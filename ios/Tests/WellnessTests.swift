@@ -47,7 +47,7 @@ final class WellnessTests: XCTestCase {
     func testUnreadableEntriesAreConfirmedButNotKept() throws {
         let batch = try read(#"{"t":"well","add":[[1,"x",5,5,""],[2,"w",5,-5,""],[3,"w",5],[4,"w",5,250,""]],"del":[]}"#)
         var log = WellnessLog()
-        let answer = log.receive(batch)
+        let answer = log.receive(batch, now: Date(timeIntervalSince1970: 2000))
         XCTAssertEqual(log.entries.map(\.id), [4])
         XCTAssertEqual(Set(answer.added), [1, 2, 3, 4])
     }
