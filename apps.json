@@ -1,0 +1,41 @@
+{
+  "name": "Not Wearable",
+  "identifier": "com.notwearable.app.source",
+  "subtitle": "Galaxy Watch and Buds with an iPhone.",
+  "iconURL": "https://raw.githubusercontent.com/ham0uda01/not-wearable/main/ios/App/Assets.xcassets/AppIcon.appiconset/icon.png",
+  "website": "https://github.com/ham0uda01/not-wearable",
+  "tintColor": "#8AA0BC",
+  "apps": [
+    {
+      "name": "Not Wearable",
+      "bundleIdentifier": "com.notwearable.app",
+      "developerName": "ham0uda01",
+      "subtitle": "Galaxy Watch and Buds with an iPhone.",
+      "localizedDescription": "Use a Samsung Galaxy Watch and Galaxy Buds with an iPhone. The watch part needs the Not Wearable app on the watch.",
+      "iconURL": "https://raw.githubusercontent.com/ham0uda01/not-wearable/main/ios/App/Assets.xcassets/AppIcon.appiconset/icon.png",
+      "tintColor": "#8AA0BC",
+      "category": "utilities",
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.developer.healthkit",
+          "com.apple.security.application-groups"
+        ],
+        "privacy": {
+          "NSBluetoothAlwaysUsageDescription": "Connects to your Galaxy Watch for health data and your Galaxy Buds for battery and earbud controls.",
+          "NSHealthUpdateUsageDescription": "Saves the steps, distance, floors, heart rate, sleep and workouts with their energy from your watch, and the water, food and breathing you log there. Mood check-ins and the flow you log in Cycle Tracking are saved only if you turn that on.",
+          "NSHealthShareUsageDescription": "Reads your steps, distance and floors, so that what your iPhone and your watch both counted counts once, and your weight, to work out the energy of a workout. It stays on your iPhone and watch.",
+          "NSLocationWhenInUseUsageDescription": "Gets the weather where you are for your watch, and prayer times if you turn them on. An approximate location is enough for those. If you turn on Find My Watch or Buds Last Seen, Not Wearable uses precise location to save where that device was last connected, on this iPhone.",
+          "NSLocationAlwaysAndWhenInUseUsageDescription": "Lets Find My Watch and Buds Last Seen save the last place when your watch or earbuds connect or go away while Not Wearable is closed. The place stays on this iPhone.",
+          "NSCalendarsFullAccessUsageDescription": "Shows your next events on your watch.",
+          "NSCalendarsWriteOnlyAccessUsageDescription": "Adds the events you create on your watch.",
+          "NSRemindersFullAccessUsageDescription": "Shows your reminders on your watch, where you can complete them.",
+          "NSCameraUsageDescription": "Lets you see the camera on your watch and take photos and videos from there.",
+          "NSMicrophoneUsageDescription": "Records the sound of videos you take from your watch.",
+          "NSPhotoLibraryAddUsageDescription": "Saves the photos you take with your watch, and the ones it sends you."
+        }
+      },
+      "versions": []
+    }
+  ],
+  "news": []
+}

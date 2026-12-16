@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What was logged, mood among it, stays off Android's cloud backup. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="wellness.xml" />
+    </cloud-backup>
+</data-extraction-rules>

@@ -1,0 +1,58 @@
+# Gradle files
+.gradle/
+build/
+
+# IntelliJ IDEA/Android Studio files
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+
+# Local configuration files
+local.properties
+.bundle/
+
+# Kotlin files
+.kotlin/
+.kotlin_build/
+
+# macOS files
+.DS_Store
+
+# Log files
+*.log
+logs/
+
+# Android specific
+captures/
+.externalNativeBuild/
+.cxx/
+cmake-build-debug/
+cmake-build-release/
+
+# Secrets and credentials
+google-services.json
+*.keystore
+*.jks
+*.keystore.b64
+
+# Backup files
+*.bak
+*.swp
+*~
+test.txt
+
+# Local tool state
+.omc/
+
+# iPhone app: made by xcodegen
+ios/*.xcodeproj/
+ios/App/Info.plist
+ios/App/*.entitlements
+ios/Widget/Info.plist
+ios/Widget/*.entitlements
+*.ipa
+
+# The built apps: they are on the releases page
+*.apk

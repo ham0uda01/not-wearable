@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark in one colour, for notifications: a G made of a watch dial and an earbud -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="1200"
+    android:viewportHeight="1200">
+    <group
+        android:translateX="-366"
+        android:translateY="-366">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M1423,639C1325,490 1155,397 966,397C658,397 409,652 409,966C409,1180 500,1340 680,1450C800,1520 960,1510 1066,1436C780,1490 495,1280 495,966C495,700 706,485 966,485C1125,485 1265,565 1350,687Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M1290,858H1362C1460,858 1523,930 1523,1010C1500,1300 1290,1535 966,1535C940,1535 910,1532 887,1528C1090,1515 1250,1370 1345,1138C1352,1120 1340,1104 1320,1104H1286C1240,1104 1219,1040 1219,981C1219,920 1240,858 1290,858Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M1219,865C1175,940 1175,1025 1219,1098C1160,1110 1082,1070 1082,1020V942C1082,900 1170,850 1219,865Z" />
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M918,966a48,48 0,1 0,96 0a48,48 0,1 0,-96 0" />
+        <path
+            android:pathData="M966,470V545M480,966H556"
+            android:strokeWidth="34"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round" />
+    </group>
+</vector>
