@@ -27,7 +27,7 @@ enum FocusWatchSound: String, AppEnum {
 /// Settings > Focus > a Focus > Add Filter. iOS allows one filter per app, so it serves the watch and the Buds.
 struct DeviceFocusFilter: SetFocusFilterIntent {
     static let title: LocalizedStringResource = "Watch and Buds"
-    static let description = IntentDescription("Sets your watch’s sound mode or Do Not Disturb, and applies a Buds preset, for this Focus. Your watch can’t start an iPhone Focus.")
+    static let description = IntentDescription("Sets your watch’s sound mode or Do Not Disturb, and applies a Buds preset, for this Focus. Your watch can’t start a Focus.")
 
     // iOS runs the filter with its defaults when a Focus ends.
     @Parameter(title: "Do Not Disturb on Watch", default: false) var isQuiet: Bool
@@ -69,7 +69,7 @@ struct WatchBatteryIntent: AppIntent {
 
 struct StepsIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Today's Steps"
-    static let description = IntentDescription("Today's steps, counted by your Galaxy Watch and your iPhone together.")
+    static let description = IntentDescription("Today's steps, counted by your Galaxy Watch and your phone together.")
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
@@ -180,7 +180,7 @@ struct SetBudsNoiseIntent: AppIntent {
 
 struct ToggleBudsNoiseIntent: AppIntent {
     static let title: LocalizedStringResource = "Switch Buds Noise Control"
-    static let description = IntentDescription("Switches between noise cancelling and ambient sound using the last setting sent from this iPhone.")
+    static let description = IntentDescription("Switches between noise cancelling and ambient sound using the last setting sent from this app.")
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
