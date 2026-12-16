@@ -138,7 +138,7 @@ struct ControlsView: View {
             BudsDivider()
             Button { companion.showsCamera = true } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "camera.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                    Image(systemName: "camera.fill").foregroundStyle(.secondary).frame(width: 26).accessibilityHidden(true)
                     BudsRowText(title: "Camera Controller", detail: "Take photos from your wrist")
                     Spacer(minLength: 0)
                 }

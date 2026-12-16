@@ -245,7 +245,7 @@ struct BudsLinkRow<Destination: View>: View {
         NavigationLink(destination: destination) {
             HStack(spacing: 12) {
                 if let symbol {
-                    Image(systemName: symbol).foregroundStyle(.secondary).accessibilityHidden(true)
+                    Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 26).accessibilityHidden(true)
                 }
                 BudsRowText(title: title, detail: detail ?? (showsValue ? "Not set" : nil), isValue: showsValue && detail != nil)
                 Spacer(minLength: 0)
