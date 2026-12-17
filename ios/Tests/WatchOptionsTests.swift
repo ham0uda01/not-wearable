@@ -16,6 +16,7 @@ final class WatchOptionsTests: XCTestCase {
             """.utf8)
         let decoded = try XCTUnwrap(WatchOptions.decode(data))
         XCTAssertEqual(decoded.health.days, 127)
+        XCTAssertNil(decoded.measurement)
         XCTAssertEqual(decoded.leftBehind, .both)
         XCTAssertEqual(decoded.tones.first?.id, decoded.tone)
         XCTAssertEqual(decoded.speech.apps, ["chat"])
@@ -32,6 +33,35 @@ final class WatchOptionsTests: XCTestCase {
         let app = try json(WatchOptions.edit(.speech, "app", true, id: 6, app: "chat"))
         XCTAssertEqual(app["app"] as? String, "chat")
         XCTAssertEqual(app["value"] as? Bool, true)
+    }
+
+    func testMeasurementParsesWatchConfirmationAndSendsSparseEdit() throws {
+        let data = Data("""
+            {"t":"watchOptions","revision":3,"leftBehind":"off","vibration":true,
+             "pattern":"short","callPattern":"classic","tone":"watch:Bell","tones":[],
+             "speech":{"on":false,"headphones":true,"language":"","speed":100,"apps":[]},
+             "health":{"heartRate":false,"high":120,"low":0,"move":true,"from":9,"to":18,"days":127,"workout":false},
+             "measurement":{"mode":"30","heartRate":true,"stepsDistance":true,"floors":false,"sleep":false,
+                            "status":"Paused in battery saver."}}
+            """.utf8)
+        let measurement = try XCTUnwrap(WatchOptions.decode(data)?.measurement)
+        XCTAssertEqual(measurement.schedule, .thirty)
+        XCTAssertTrue(measurement.stepsDistance)
+        XCTAssertFalse(measurement.floors)
+        XCTAssertTrue(measurement.heartRate)
+        XCTAssertFalse(measurement.sleep)
+        XCTAssertEqual(measurement.status, "Paused in battery saver.")
+
+        let edit = try json(WatchOptions.edit(.measurement, "mode", WatchOptions.HeartRateMode.five.rawValue, id: 8))
+        XCTAssertEqual(edit["group"] as? String, "measurement")
+        XCTAssertEqual(edit["field"] as? String, "mode")
+        XCTAssertEqual(edit["value"] as? String, "5")
+        XCTAssertEqual(edit["id"] as? Int, 8)
+        XCTAssertNil(edit["sleep"])
+
+        let future = String(decoding: data, as: UTF8.self).replacingOccurrences(of: #""30""#, with: #""future""#)
+        XCTAssertNil(WatchOptions.decode(Data(future.utf8))?.measurement?.schedule)
+        XCTAssertEqual(WatchOptions.decode(Data(future.utf8))?.measurement?.stepsDistance, true)
     }
 
     func testFocusMessageAndAcknowledgement() throws {

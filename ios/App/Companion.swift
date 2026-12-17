@@ -12,7 +12,6 @@ final class Companion: ObservableObject {
     let library: WorkoutLibrary
     let weather = WeatherService()
     let agenda = AgendaService()
-    let faith = FaithService()
     let shortcuts = ShortcutRunner()
     let wellness = WellnessService()
     let medication = MedicationService()
@@ -35,6 +34,10 @@ final class Companion: ObservableObject {
     @Published private(set) var watchDoNotDisturb: Bool?
     @Published private(set) var canSetDoNotDisturb = false
     @Published var showsCamera = false
+    @Published private(set) var savingAppleHealth = false
+    @Published private(set) var healthReplayIssue: String?
+    private var healthSyncPending = false
+    private static let replayHealthKey = "replayHealthHistory"
     /// What the watch said about the last setting asked to be opened on it.
     @Published private(set) var displayAnswer: String?
     @Published var maxHeartRate = UserDefaults.standard.object(forKey: "maxHeartRate") as? Int ?? 190 {
@@ -67,6 +70,7 @@ final class Companion: ObservableObject {
     private var toldUnits: String?
     private var toldCharging: Bool?
     private var toldBuds: Data?
+    private var toldBudsTarget: BudsWatchTarget??
     /// Asked for while the watch was away: told to it when it's back.
     private var waitingDoNotDisturb: Bool?
     private var focusQuiet = UserDefaults.standard.bool(forKey: "focusWatchQuiet")
@@ -90,9 +94,11 @@ final class Companion: ObservableObject {
         link.onReady = { [weak self] in
             guard let self else { return }
             self.watchOptions.reset()
+            self.notifications.newConnection()
             self.medicalCard.newConnection()
             self.toldShare = nil
             self.toldBuds = nil
+            self.toldBudsTarget = nil
             self.hello()
             self.tellBuds()
             self.tellBattery(always: true)
@@ -104,16 +110,20 @@ final class Companion: ObservableObject {
             // Read after @Published changes, once the current Bluetooth callback has finished.
             Task { @MainActor in self?.tellBuds() }
         }.store(in: &subscriptions)
+        BudsLink.shared.sendToWatch = { [weak self] in self?.link.send($0) ?? false }
+        BudsLink.shared.$watchTarget.dropFirst().sink { [weak self] _ in
+            Task { @MainActor in self?.tellBuds() }
+        }.store(in: &subscriptions)
         link.onStatus = { [weak self] in self?.tellBattery(); self?.wakeUp(); self?.watchPlace.watchIs(.seen) }
         watchPlace.isWatchNear = { [weak self] in self?.link.link == .connected }
         link.onConnection = { [weak self] in self?.watchPlace.watchIs($0 ? .connected : .left) }
         link.onChange = { [weak self] in self?.watchChanged(from: $0, to: $1) }
         link.onRecords = { [weak self] in self?.shareSteps() }
-        link.onSaved = { [weak self] in await self?.countTogether() }
+        link.onSaved = { [weak self] in await self?.syncAppleHealth() }
+        link.health.requestSync = { [weak self] in await self?.syncAppleHealth() }
         weather.onUpdate = { [weak self] in self?.link.send($0) }
         weather.cities.onUpdate = { [weak self] in self?.link.send($0) }
         agenda.onUpdate = { [weak self] in self?.link.send($0) }
-        faith.onVerse = { [weak self] in self?.link.send($0) }
         shortcuts.onChange = { [weak self] in
             guard let self else { return }
             self.link.send(self.shortcuts.message)
@@ -122,7 +132,7 @@ final class Companion: ObservableObject {
             guard let self, let message = self.quickReplies.message else { return }
             self.link.send(message)
         }
-        notifications.send = { [weak self] in self?.link.send($0) }
+        notifications.send = { [weak self] in self?.link.send($0) ?? false }
         medication.send = { [weak self] in self?.link.send($0) }
         cycle.send = { [weak self] in self?.link.send($0) }
         sound.send = { [weak self] in self?.link.send($0) ?? false }
@@ -130,7 +140,6 @@ final class Companion: ObservableObject {
         watchOptions.send = { [weak self] in self?.link.send($0) ?? false }
         medicalCard.send = { [weak self] in self?.link.send($0) ?? false }
         plans.send = { [weak self] in _ = self?.link.send($0) }
-        faith.onVerseOff = { [weak self] in self?.link.send(Message.json("forget", ["what": "verse"])) }
         finder.onChange = { [weak self] on in self?.link.send(Message.json("ringing", ["on": on])) }
         camera.canSendPreview = { [weak self] in self?.link.isIdle == true }
         camera.onPreview = { [weak self] in self?.link.send(Message.preview(jpeg: $0), fast: true) }
@@ -139,10 +148,10 @@ final class Companion: ObservableObject {
             // Published before it changes: tell the watch once it has
             Task { @MainActor in guard let self else { return }; self.tellCamera(self.camera.state) }
         }.store(in: &subscriptions)
-        // Turned on, or allowed for water, food and breathing: what waited can be saved now
-        link.health.$state.removeDuplicates().filter { $0 == .on }.sink { [weak self] _ in
-            Task { await self?.saveWellness() }
-        }.store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in await self?.syncAppleHealth() }
+            }.store(in: &subscriptions)
         UIDevice.current.isBatteryMonitoringEnabled = true
         NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)
             .receive(on: RunLoop.main)
@@ -176,14 +185,22 @@ final class Companion: ObservableObject {
         guard link.canTalk else { return }
         let message = BudsWatchMessage.state(BudsLink.shared.watchState).data
         if message != toldBuds, link.send(message) { toldBuds = message }
+        let target = BudsLink.shared.watchTarget
+        if toldBudsTarget != .some(target), link.send(BudsRelay.message(target, told: toldBudsTarget ?? nil)) {
+            toldBudsTarget = .some(target)
+        }
     }
 
     private func controlBuds(_ message: Data) {
         guard link.canTalk, case let .request(id, session, change)? = BudsWatchMessage(message) else { return }
+        answerBuds(id) { try BudsLink.shared.sendFromWatch(change, session: session) }
+    }
+
+    private func answerBuds(_ id: String, _ action: () throws -> Void) {
         let result: BudsWatchMessage.Result
         var busy = false
         do {
-            try BudsLink.shared.sendFromWatch(change, session: session)
+            try action()
             result = .sent
         } catch BudsError.disconnected {
             result = .notConnected
@@ -201,7 +218,12 @@ final class Companion: ObservableObject {
         if let message = weather.message { link.send(message) }
         if let message = weather.cities.message { link.send(message) }
         if let message = agenda.message { link.send(message) }
-        link.send(faith.message ?? Message.json("forget", ["what": "verse"]))
+        // Saved by the removed prayer times and verse, with a rough location.
+        for name in ["faith.json", "verse.json"] {
+            if let folder = Signing.groupContainer { try? FileManager.default.removeItem(at: folder.appending(path: name)) }
+        }
+        // Clear the cached verse on older watches.
+        link.send(Message.json("forget", ["what": "verse"]))
         link.send(shortcuts.message)
         // Also when they're off: that's how the watch finds out
         if medication.reload() { link.send(medication.message) }
@@ -214,7 +236,6 @@ final class Companion: ObservableObject {
             await countTogether()
             await agenda.refresh()
             weather.refresh(olderThan: 1800)
-            await faith.refresh()
             await sendMaps()
         }
     }
@@ -238,12 +259,12 @@ final class Companion: ObservableObject {
             showsCamera = true
         }
         Task {
-            if await link.health.shouldAskAgain() { await link.turnOnHealth() }
-            await countTogether()
+            if await link.health.shouldAskAgain() {
+                await link.turnOnHealth()
+            } else {
+                await syncAppleHealth()
+            }
             await agenda.refresh()
-            await faith.refresh()
-            await saveToHealth()
-            await saveWellness()
             await sendMaps()
         }
     }
@@ -259,7 +280,6 @@ final class Companion: ObservableObject {
         Task {
             await countTogether()
             await agenda.refresh()
-            await faith.refresh()
             // Enough for the forecast to arrive
             try? await Task.sleep(for: .seconds(5))
             UIApplication.shared.endBackgroundTask(background)
@@ -285,6 +305,18 @@ final class Companion: ObservableObject {
             if let text = json["text"] as? String { Sharing.receive(text: text) }
         case "buds-set":
             controlBuds(message)
+        case "buds-do":
+            if let id = json["id"] as? String, let control = json["control"] as? String, let option = json["option"] as? Int {
+                answerBuds(id) { try BudsLink.shared.sendForWatch(control: control, option: option) }
+            }
+        case "buds-sent":
+            if let control = json["control"] as? String, let option = json["option"] as? Int {
+                BudsLink.shared.watchSent(control: control, option: option)
+            }
+        case "buds-relay-result":
+            if let id = json["id"] as? String {
+                BudsLink.shared.watchFinished(id: id, code: json["result"] as? String ?? "")
+            }
         case "battery":
             tellBattery(always: true)
         case "unlocked?":
@@ -296,6 +328,8 @@ final class Companion: ObservableObject {
             watchSettings.receive(json)
         case WatchOptions.response:
             watchOptions.receive(message, id: json["id"] as? Int)
+        case WatchOptions.samsungHealthOpened:
+            watchOptions.samsungHealthOpened(json["say"] as? String)
         case MedicalCard.response:
             medicalCard.acknowledge(json)
         case FocusSoundUpdate.response:
@@ -333,7 +367,7 @@ final class Companion: ObservableObject {
             link.send(answer)
             let background = UIApplication.shared.beginBackgroundTask()
             Task {
-                await saveWellness()
+                await syncAppleHealth()
                 UIApplication.shared.endBackgroundTask(background)
             }
         case "med":
@@ -355,6 +389,7 @@ final class Companion: ObservableObject {
             watchDoNotDisturb = json["dnd"] as? Bool
             canSetDoNotDisturb = json["dndAllowed"] as? Bool ?? false
             if json["medicalCard"] as? Bool == true { medicalCard.watchIsSupported() }
+            BudsLink.shared.setWatchPassesOn(json["budsRelay"] as? Bool == true)
         case "plan":
             mobilePlan.receive(json)
         case "planopened":
@@ -432,22 +467,51 @@ final class Companion: ObservableObject {
         }
         link.send(Message.json("ack", ["id": Int(workout.id)]))
         Task {
-            await saveToHealth()
+            await syncAppleHealth()
             await sendMaps()
             UIApplication.shared.endBackgroundTask(background)
         }
     }
 
-    func saveToHealth() async {
-        for workout in library.workouts where library.notes[workout.id]?.isSavedToHealth != true {
-            guard await link.health.save(workout, name: library.name(of: workout), watch: link.details?.model)
-            else { return }
-            library.update(workout.id) { $0.isSavedToHealth = true }
+    /// One pass at a time, so a workout can clear overlapping estimates before more energy is written.
+    func syncAppleHealth(replay: Bool = false) async {
+        if replay { UserDefaults.standard.set(true, forKey: Self.replayHealthKey) }
+        healthSyncPending = true
+        guard !savingAppleHealth else { return }
+        savingAppleHealth = true
+        defer { savingAppleHealth = false }
+        while healthSyncPending {
+            healthSyncPending = false
+            let health = link.health
+            guard health.beginSync() else {
+                if !health.isOn { await countTogether() }
+                continue
+            }
+            if UserDefaults.standard.bool(forKey: Self.replayHealthKey) {
+                guard wellness.replayHealthHistory() else {
+                    healthReplayIssue = "Couldn't prepare your saved wellness data for export. Try again."
+                    return
+                }
+                health.resetProgress()
+                UserDefaults.standard.removeObject(forKey: Self.replayHealthKey)
+                healthReplayIssue = nil
+            }
+            let watch = link.details?.model
+            let retained = link.archive.retainedForHealth()
+            for archive in retained { await health.export(archive, watch: nil) }
+            await health.export(link.archive, watch: watch)
+            for workout in library.workouts {
+                if health.waitingForUnlock || !health.isOn { break }
+                await health.saveWorkout(workout, name: library.name(of: workout), watch: watch)
+            }
+            await wellness.syncHealth(health, watch: watch)
+            // Use the current library, including any workouts received during the pass.
+            for archive in retained {
+                await health.exportEstimatedEnergy(archive, workouts: library.workouts, watch: nil)
+            }
+            await health.exportEstimatedEnergy(link.archive, workouts: library.workouts, watch: watch)
+            await countTogether()
         }
-    }
-
-    private func saveWellness() async {
-        await wellness.syncHealth(link.health, watch: link.details?.model)
     }
 
     /// The watch can't draw a map itself; it gets a picture of each recent route.

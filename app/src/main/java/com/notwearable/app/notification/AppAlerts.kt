@@ -6,6 +6,8 @@ import com.notwearable.app.settings.SettingsManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
+import java.net.URI
 
 /** What an iPhone app's notifications do on the watch. The codes are saved and sent: don't rename them. */
 enum class AppMode(val code: String, val title: String) {
@@ -26,6 +28,55 @@ enum class AppMode(val code: String, val title: String) {
  * settings file, so they're part of the backup. One for the whole process.
  */
 object AppAlerts {
+    internal const val MANAGE_APPS = "manageApps"
+
+    internal sealed interface AppEdit {
+        val app: String
+
+        data class Add(override val app: String, val name: String, val mode: AppMode, val icon: String?) : AppEdit
+        data class Remove(override val app: String) : AppEdit
+
+        companion object {
+            private val bundleId = Regex("[A-Za-z0-9][A-Za-z0-9.-]{0,254}")
+
+            fun parse(json: JSONObject): AppEdit? {
+                val app = (json.opt("app") as? String)?.takeIf { it.isNotBlank() && it.length <= 255 }
+                    ?: return null
+                return when (json.opt("action")) {
+                    "add" -> {
+                        if (!bundleId.matches(app)) return null
+                        val name = (json.opt("name") as? String)?.trim()?.takeIf { it.length in 1..150 }
+                            ?: return null
+                        val mode = AppMode.of(json.opt("mode") as? String) ?: return null
+                        Add(app, name, mode, artworkUrl(json.opt("icon") as? String))
+                    }
+                    "remove" -> Remove(app)
+                    else -> null
+                }
+            }
+
+            private fun artworkUrl(value: String?): String? {
+                if (value == null || value.length > 1024) return null
+                val uri = runCatching { URI(value) }.getOrNull() ?: return null
+                val host = uri.host?.lowercase() ?: return null
+                return value.takeIf {
+                    uri.scheme == "https" && uri.userInfo == null &&
+                        (host == "mzstatic.com" || host.endsWith(".mzstatic.com"))
+                }
+            }
+        }
+    }
+
+    internal data class ListedApp(val id: String, val name: String, val mode: AppMode)
+
+    /** Include a first notification immediately, even if its ANCS name arrives later. */
+    internal fun listedApps(rules: Rules, names: List<Pair<String, String>>): List<ListedApp> {
+        val namesById = names.toMap()
+        return (rules.seen + rules.off + rules.silent + namesById.keys).map { id ->
+            ListedApp(id, namesById[id] ?: AppNameResolver.fallbackName(id), rules.modeOf(id))
+        }.sortedWith(compareBy({ it.name.lowercase() }, { it.id }))
+    }
+
     private const val KEY_OFF = "muted_apps"
     private const val KEY_SILENT = "silent_apps"
     private const val KEY_SEEN = "seen_apps"
@@ -35,10 +86,14 @@ object AppAlerts {
     private const val KEY_FULL_TEXT = "alert_full_text"
     private const val KEY_HIDE_DETAILS = "alert_hide_details"
 
+    internal val appListSettings = setOf(
+        KEY_OFF, KEY_SILENT, KEY_SEEN, KEY_NEW_APPS, NotificationSpeech.KEY_APPS
+    )
+
     data class Rules(
         val off: Set<String> = emptySet(),
         val silent: Set<String> = emptySet(),
-        /** Apps that have sent something before: [newApps] doesn't apply to them. */
+        /** Apps already seen or chosen: [newApps] doesn't apply to them. */
         val seen: Set<String> = emptySet(),
         val newApps: AppMode = AppMode.BUZZ,
         val quietWhileUnlocked: Boolean = false,
@@ -63,6 +118,15 @@ object AppAlerts {
             silent = if (mode == AppMode.SILENT) silent + app else silent - app,
             seen = seen + app
         )
+
+        fun without(app: String) = copy(off = off - app, silent = silent - app, seen = seen - app)
+
+        fun existingId(app: String): String? {
+            if (app in seen || app in off || app in silent) return app
+            return seen.firstOrNull { it.equals(app, ignoreCase = true) }
+                ?: off.firstOrNull { it.equals(app, ignoreCase = true) }
+                ?: silent.firstOrNull { it.equals(app, ignoreCase = true) }
+        }
 
         /** [app] sent something: the first time, it gets the mode for new apps. */
         fun meeting(app: String): Rules = when {
@@ -93,6 +157,22 @@ object AppAlerts {
     /** For a notification from [app] that just arrived. */
     fun meet(app: String): AppMode = change { it.meeting(app) }.modeOf(app)
 
+    @Synchronized
+    internal fun editApp(context: Context, edit: AppEdit) {
+        val app = _rules.value.existingId(edit.app) ?: edit.app
+        when (edit) {
+            is AppEdit.Add -> {
+                AppNameResolver.saveChosen(context, app, edit.name, edit.icon)
+                setMode(app, edit.mode)
+            }
+            is AppEdit.Remove -> {
+                AppNameResolver.forget(context, app)
+                change { it.without(app) }
+                NotificationSpeech.edit(context, "app", false, app)
+            }
+        }
+    }
+
     fun setMode(app: String, mode: AppMode) = change { it.with(app, mode) }
     fun setNewApps(mode: AppMode) = change { it.copy(newApps = mode) }
     fun setQuietWhileUnlocked(on: Boolean) = change { it.copy(quietWhileUnlocked = on) }
@@ -120,7 +200,7 @@ object AppAlerts {
     }
 
     @Synchronized
-    private fun reload() {
+    internal fun reload() {
         fun apps(key: String) = prefs.getStringSet(key, null).orEmpty().toSet()
         _rules.value = Rules(
             apps(KEY_OFF), apps(KEY_SILENT), apps(KEY_SEEN),

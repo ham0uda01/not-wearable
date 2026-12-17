@@ -44,6 +44,55 @@ struct HealthArchive {
         savedCount = nil
     }
 
+    /// Keep a replaced watch's recent records available for Health export, including while Health is locked.
+    func retainForHealth() -> Bool {
+        guard let folder = retainedFolder, storeId != 0, !records.isEmpty else { return true }
+        let url = folder.appending(path: "\(storeId).bin")
+        var saved = HealthArchive(file: url)
+        let existing = Dictionary(saved.records.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let combined = records.reduce(into: existing) { $0[$1.id] = $1 }
+        saved.use(storeId: storeId)
+        saved.records = combined.values.sorted { $0.id < $1.id }
+        saved.byType = Dictionary(grouping: saved.records, by: \.type)
+        saved.lastId = max(saved.lastId, lastId)
+        saved.savedCount = nil
+        guard saved.save([]) else { return false }
+        var directory = folder
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? directory.setResourceValues(values)
+        return true
+    }
+
+    func retainedForHealth(now: Date = .now) -> [HealthArchive] {
+        guard let folder = retainedFolder,
+              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        else { return [] }
+        let oldest = Int(now.timeIntervalSince1970) - Self.retention
+        return files.filter { $0.pathExtension == "bin" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .compactMap { url in
+                var snapshot = HealthArchive(file: url)
+                // An inaccessible file is left for a later pass.
+                guard snapshot.storeId != 0 else { return nil }
+                let count = snapshot.records.count
+                snapshot.records.removeAll { $0.end <= oldest }
+                if snapshot.records.isEmpty {
+                    try? FileManager.default.removeItem(at: url)
+                    return nil
+                }
+                snapshot.byType = Dictionary(grouping: snapshot.records, by: \.type)
+                if snapshot.records.count != count {
+                    snapshot.savedCount = nil
+                    _ = snapshot.save([])
+                }
+                return snapshot
+            }
+    }
+
+    private var retainedFolder: URL? {
+        file?.deletingPathExtension().appendingPathExtension("retained")
+    }
+
     /// False if it couldn't be saved; the watch then keeps the records and sends them again.
     mutating func add(_ new: [HealthRecord], upTo id: UInt32, now: Date = .now) -> Bool {
         let before = self

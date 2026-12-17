@@ -71,3 +71,44 @@ extension UIDevice.BatteryState {
         }
     }
 }
+
+struct HealthSyncStatus: Decodable, Equatable {
+    static let requestKind = "health-sync?"
+    static let responseKind = "health-sync"
+
+    let id: Int
+    let store: UInt64
+    let recording: Bool
+    let missing: [String]
+    let problem: String?
+    let finish: String?
+    let waiting: Int?
+    let synced: Int64?
+    let latest: [String: Int64]?
+    let storeProblem: String?
+    let stress: Stress?
+
+    struct Stress: Decodable, Equatable {
+        let available: Bool
+        let status: String?
+    }
+
+    static func request(id: Int, turnOn: Bool = false) -> Data {
+        Message.json(requestKind, turnOn ? ["id": id, "on": true] : ["id": id])
+    }
+
+    init?(_ data: Data) {
+        struct Kind: Decodable { let t: String }
+        let decoder = JSONDecoder()
+        guard let kind = try? decoder.decode(Kind.self, from: data), kind.t == Self.responseKind,
+              let status = try? decoder.decode(Self.self, from: data), status.id > 0 else { return nil }
+        self = status
+    }
+
+    func latestDate(for type: HealthType) -> Date? { date(latest?[String(type.rawValue)]) }
+    var lastSync: Date? { date(synced) }
+
+    private func date(_ seconds: Int64?) -> Date? {
+        seconds.flatMap { $0 > 0 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil }
+    }
+}

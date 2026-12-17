@@ -83,11 +83,15 @@ private struct WeekSummaryView: View {
     var body: some View {
         if !library.workouts.isEmpty {
             TimelineView(.everyMinute) { context in
-                let weeks = Training.weeks(library.workouts, count: 2, now: context.date)
+                let calendar = Calendar.current
+                let thisWeek = calendar.dateInterval(of: .weekOfYear, for: context.date)?.start ?? context.date
+                let lastWeek = calendar.date(byAdding: .weekOfYear, value: -1, to: thisWeek) ?? thisWeek
+                let recent = library.workouts.prefix { $0.startDate >= lastWeek }
+                let weeks = Training.weeks(Array(recent), count: 2, now: context.date, calendar: calendar)
                 let last = weeks[0], this = weeks[1]
                 let units = DistanceUnits.current
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Workouts This Week").font(.headline)
+                    Text("This Week").font(.headline)
                     row("Workouts", this.count.formatted(), last.count.formatted())
                     row("Time", Self.duration(this.active), Self.duration(last.active))
                     row("Distance", "\(units.distance(this.distance)) \(units.name)", "\(units.distance(last.distance)) \(units.name)")

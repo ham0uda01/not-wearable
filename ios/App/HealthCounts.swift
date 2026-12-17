@@ -110,23 +110,33 @@ extension HealthExporter {
         do {
             for metric in HealthCounts.metrics {
                 guard let (type, unit) = Self.counted(metric) else { continue }
-                func statistics(from start: Date, every interval: DateComponents) async throws -> [HKStatistics] {
-                    try await HKStatisticsCollectionQueryDescriptor(
-                        predicate: .quantitySample(
-                            type: type, predicate: HKQuery.predicateForSamples(withStart: start, end: now)
-                        ),
-                        options: [.cumulativeSum, .separateBySource], anchorDate: today, intervalComponents: interval
-                    ).result(for: store).statistics()
+                func statistics(
+                    from start: Date, every interval: DateComponents, options: HKStatisticsOptions = .cumulativeSum
+                ) async throws -> [HKStatistics] {
+                    do {
+                        return try await HKStatisticsCollectionQueryDescriptor(
+                            predicate: .quantitySample(
+                                type: type, predicate: HKQuery.predicateForSamples(withStart: start, end: now)
+                            ),
+                            options: options, anchorDate: today, intervalComponents: interval
+                        ).result(for: store).statistics()
+                    } catch let error as HKError where error.code == .errorNoData {
+                        return []
+                    }
                 }
                 func totals(_ statistics: [HKStatistics]) -> [Date: Double] {
                     Dictionary(statistics.compactMap { part in
                         part.sumQuantity().map { (part.startDate, $0.doubleValue(for: unit)) }
-                    }, uniquingKeysWith: +)
+                    }, uniquingKeysWith: { first, _ in first })
                 }
                 let days = try await statistics(from: first, every: DateComponents(day: 1))
                 result.byDay[metric] = totals(days)
                 result.byHour[metric] = totals(try await statistics(from: today, every: DateComponents(hour: 1)))
-                if let day = days.first(where: { $0.startDate == today }) {
+                // Request totals and per-source counts separately so HealthKit merges overlapping counts.
+                let sources = try await statistics(
+                    from: today, every: DateComponents(day: 1), options: [.cumulativeSum, .separateBySource]
+                )
+                if let day = sources.first(where: { $0.startDate == today }) {
                     result.others[metric] = (day.sources ?? []).compactMap { source in
                         guard source != .default(), let sum = day.sumQuantity(for: source) else { return nil }
                         return HealthCounts.Source(

@@ -1,12 +1,11 @@
 package com.notwearable.app.tile
 
 import android.content.Context
-import androidx.wear.protolayout.ActionBuilders
 import androidx.wear.protolayout.DeviceParametersBuilders.DeviceParameters
 import androidx.wear.protolayout.LayoutElementBuilders.LayoutElement
 import com.notwearable.app.phone.BudsMessage
 import com.notwearable.app.phone.BudsRemote
-import com.notwearable.app.ui.GlanceActivity
+import com.notwearable.app.ui.BudsActivity
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
@@ -35,7 +34,7 @@ class BudsTileService : GlanceTile() {
             text("Galaxy Buds", 18f, bold = true), space(4f), text(remote.status, 13f, GRAY)
         )
 
-        val page = open(GlanceActivity::class.java, "open_buds", GlanceActivity.EXTRA_BUDS to ActionBuilders.booleanExtra(true))
+        val page = open(BudsActivity::class.java, "open_buds")
         val taps = if (remote.canSend) buds.modes.associateBy { UUID.randomUUID().toString() } else emptyMap()
         if (taps.isNotEmpty()) buttons.set(Buttons(remote.phoneSession, buds.session, taps))
 
@@ -43,12 +42,12 @@ class BudsTileService : GlanceTile() {
         val rows = buds.modes.chunked(2).map { modes ->
             val elements = modes.map { mode ->
                 val click = taps.entries.firstOrNull { it.value == mode }?.key?.let { reload(it) } ?: page
-                capsule(mode.tileTitle, if (mode == buds.mode) dark(BLUE) else PLATTER, click)
+                capsule(mode.tileTitle, if (mode == buds.mode) BLUE else PLATTER, click)
             }
             if (elements.size == 1) row(elements[0]) else row(elements[0], space(4f), elements[1])
         }
         val note = when {
-            !remote.phoneConnected || !remote.fresh || !buds.connected -> remote.status
+            !remote.isDirect && (!remote.phoneConnected || !remote.fresh || !buds.connected) -> remote.status
             remote.feedback != null -> remote.feedback
             buds.mode != null -> "Last sent · ${buds.mode.tileTitle}"
             else -> remote.status

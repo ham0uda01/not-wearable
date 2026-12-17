@@ -6,6 +6,7 @@ enum HealthType: UInt8, CaseIterable {
     case steps = 1, distance, floors, heartRate, sleep
     /// Everything burned, including at rest.
     case calories
+    case stress, hrvSDNN, hrvRMSSD
 }
 
 /// One measurement from the watch.
@@ -50,16 +51,32 @@ enum SyncProtocol {
         var isOnWrist: Bool?
         var isBatterySaverOn: Bool
         var isRecording: Bool
+        var supportsHealthSync = false
     }
 
     enum Frame: Equatable {
         case records([HealthRecord])
         /// Everything asked for was sent, up to this id.
         case end(UInt32)
+        case pageRecords(token: UInt16, count: Int, records: [HealthRecord])
+        case pageEnd(token: UInt16, id: UInt32, count: Int)
     }
 
     static func readAfter(_ id: UInt32) -> Data { command(1, id) }
     static func acknowledge(_ id: UInt32) -> Data { command(2, id) }
+
+    static func readPage(after id: UInt32, storeId: UInt64, token: UInt16) -> Data {
+        var data = command(3, id)
+        data.append(little: storeId)
+        data.append(little: token)
+        return data
+    }
+
+    static func acknowledge(_ id: UInt32, storeId: UInt64) -> Data {
+        var data = command(4, id)
+        data.append(little: storeId)
+        return data
+    }
 
     private static func command(_ code: UInt8, _ id: UInt32) -> Data {
         var data = Data([code])
@@ -79,7 +96,8 @@ enum SyncProtocol {
             isCharging: flags & 1 != 0,
             isOnWrist: flags & 2 != 0 ? flags & 4 != 0 : nil,
             isBatterySaverOn: flags & 8 != 0,
-            isRecording: flags & 16 != 0
+            isRecording: flags & 16 != 0,
+            supportsHealthSync: flags & 32 != 0
         )
     }
 
@@ -96,6 +114,17 @@ enum SyncProtocol {
             guard data.count == 5 else { return nil }
             var reader = Reader(data.dropFirst())
             return .end(reader.next(UInt32.self))
+        case 3:
+            guard data.count >= 4 else { return nil }
+            var reader = Reader(data.dropFirst())
+            let token = reader.next(UInt16.self), count = Int(reader.next(UInt8.self))
+            let body = data.dropFirst(4)
+            guard count > 0, body.count == count * recordSize else { return nil }
+            return .pageRecords(token: token, count: count, records: parseRecords(body))
+        case 4:
+            guard data.count == 9 else { return nil }
+            var reader = Reader(data.dropFirst())
+            return .pageEnd(token: reader.next(UInt16.self), id: reader.next(UInt32.self), count: Int(reader.next(UInt16.self)))
         default:
             return nil
         }
@@ -109,6 +138,10 @@ enum SyncProtocol {
             let start = reader.next(UInt32.self), duration = reader.next(UInt16.self)
             let value = Float(bitPattern: reader.next(UInt32.self))
             guard let type = HealthType(rawValue: code), value.isFinite else { return nil }
+            if type == .stress, !(0...100).contains(value) { return nil }
+            if type == .hrvSDNN || type == .hrvRMSSD {
+                guard value >= 0, duration > 0 else { return nil }
+            }
             return HealthRecord(id: id, type: type, start: start, duration: duration, value: value)
         }
     }
@@ -157,4 +190,62 @@ struct WatchDetails: Codable, Equatable {
     var totalMB: Int?
     var uptimeS: Int?
     var batteryC: Double?
+}
+
+/// An uncommitted transfer. A retry starts from the last page written to the archive.
+struct HealthTransfer {
+    enum Update: Equatable {
+        case ignored, receiving, incomplete, finished(UInt32, [HealthRecord])
+    }
+
+    let storeId: UInt64
+    let after: UInt32
+    let token: UInt16?
+    private var records: [HealthRecord] = []
+    private var received = 0
+
+    init(storeId: UInt64, after: UInt32, token: UInt16?) {
+        self.storeId = storeId
+        self.after = after
+        self.token = token
+    }
+
+    var request: Data {
+        if let token { return SyncProtocol.readPage(after: after, storeId: storeId, token: token) }
+        return SyncProtocol.readAfter(after)
+    }
+
+    mutating func receive(_ frame: SyncProtocol.Frame, storeId: UInt64) -> Update {
+        guard self.storeId == storeId else { return .ignored }
+        switch frame {
+        case .records(let batch) where token == nil:
+            return append(batch, count: batch.count)
+        case .pageRecords(let token, let count, let batch) where token == self.token:
+            guard received + count <= 240 else { return .incomplete }
+            return append(batch, count: count)
+        case .end(let id) where token == nil:
+            return finish(id)
+        case .pageEnd(let token, let id, let count) where token == self.token:
+            guard count == received, (count == 0) == (id == after) else { return .incomplete }
+            return finish(id)
+        default:
+            return .ignored
+        }
+    }
+
+    private mutating func append(_ batch: [HealthRecord], count: Int) -> Update {
+        var previous = records.last?.id ?? after
+        for record in batch {
+            guard record.id > previous else { return .incomplete }
+            previous = record.id
+        }
+        records += batch
+        received += count
+        return .receiving
+    }
+
+    private func finish(_ id: UInt32) -> Update {
+        guard id >= (records.last?.id ?? after), id > after || received == 0 else { return .incomplete }
+        return .finished(id, records)
+    }
 }

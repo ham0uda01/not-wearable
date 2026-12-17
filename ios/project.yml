@@ -7,14 +7,9 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "3"
+    CURRENT_PROJECT_VERSION: "6"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
-
-packages:
-  Adhan:
-    url: https://github.com/batoulapps/adhan-swift
-    from: 1.5.0
 
 targets:
   NotWearable:
@@ -23,7 +18,6 @@ targets:
     sources: [App, Shared]
     dependencies:
       - target: NotWearableWidget
-      - package: Adhan
     info:
       path: App/Info.plist
       properties:
@@ -35,7 +29,7 @@ targets:
         NSBluetoothAlwaysUsageDescription: Connects to your Galaxy Watch for health data and your Galaxy Buds for battery and earbud controls.
         NSHealthUpdateUsageDescription: Saves the steps, distance, floors, heart rate, sleep and workouts with their energy from your watch, and the water, food and breathing you log there. Mood check-ins and the flow you log in Cycle Tracking are saved only if you turn that on.
         NSHealthShareUsageDescription: Reads your steps, distance and floors, so that what your iPhone and your watch both counted counts once, and your weight, to work out the energy of a workout. It stays on your iPhone and watch.
-        NSLocationWhenInUseUsageDescription: Gets the weather where you are for your watch, and prayer times if you turn them on. An approximate location is enough for those. If you turn on Find My Watch or Buds Last Seen, Not Wearable uses precise location to save where that device was last connected, on this iPhone.
+        NSLocationWhenInUseUsageDescription: Gets the weather where you are for your watch. An approximate location is enough for that. If you turn on Find My Watch or Buds Last Seen, Not Wearable uses precise location to save where that device was last connected, on this iPhone.
         NSLocationAlwaysAndWhenInUseUsageDescription: Lets Find My Watch and Buds Last Seen save the last place when your watch or earbuds connect or go away while Not Wearable is closed. The place stays on this iPhone.
         NSCalendarsFullAccessUsageDescription: Shows your next events on your watch.
         NSCalendarsWriteOnlyAccessUsageDescription: Adds the events you create on your watch.
@@ -64,8 +58,6 @@ targets:
     type: app-extension
     platform: iOS
     sources: [Widget, Shared]
-    dependencies:
-      - package: Adhan
     info:
       path: Widget/Info.plist
       properties:

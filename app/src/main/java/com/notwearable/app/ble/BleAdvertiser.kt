@@ -16,6 +16,7 @@ import android.content.Context
 import android.os.ParcelUuid
 import android.util.Log
 import com.notwearable.app.ancs.AncsConstants
+import com.notwearable.app.phone.BudsDirect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,6 +66,7 @@ class BleAdvertiser(private val context: Context) {
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (BudsDirect.isBuds(device.address)) return
             if (newState == BluetoothGatt.STATE_CONNECTED) {
                 Log.i(TAG, "iPhone connected to GATT server: ${device.address}")
                 stopAdvertising()

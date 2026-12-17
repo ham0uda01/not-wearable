@@ -1,7 +1,7 @@
 #if DEBUG
 import SwiftUI
 
-/// Example data for screenshots: start the app with `-demo home`, `steps`, `heart`, `details`,
+/// Example data for screenshots: start the app with `-demo home`, `summary`, `steps`, `heart`, `details`,
 /// `workouts`, `workout`, `graphs`, `records`, `routes`, `watch`, `buds`, `alerts`, `settings` or `widget`. Debug builds only.
 enum Demo {
     private static let argument: String? = {
@@ -44,7 +44,8 @@ enum Demo {
         case "steps": AnyView(NavigationStack { MetricView(metric: .steps) })
         case "heart": AnyView(NavigationStack { MetricView(metric: .heartRate) })
         case "details": AnyView(NavigationStack { WatchDetailsView() })
-        case "workouts": AnyView(WorkoutsView())
+        case "summary": AnyView(RootView(tab: .summary, showWorkoutsOnLaunch: true))
+        case "workouts": AnyView(NavigationStack { WorkoutFeed(library: Companion.shared.library) })
         case "workout": AnyView(NavigationStack { WorkoutView(workout: workouts[0], library: Companion.shared.library) })
         case "graphs": AnyView(NavigationStack { WorkoutView(workout: workouts[0], library: Companion.shared.library) }
             .defaultScrollAnchor(.bottom))

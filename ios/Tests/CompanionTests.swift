@@ -141,6 +141,22 @@ final class WorkoutTests: XCTestCase {
     }
 
     @MainActor
+    func testSummaryShowsOnlyTheThreeNewestWorkouts() {
+        let newestFirst = (0..<6).map { offset in
+            workout([4], start: 1_765_424_800 - UInt32(offset) * 3600)
+        }
+        let library = WorkoutLibrary(folder: nil, workouts: newestFirst)
+        let section = RecentWorkoutsSection(library: library)
+
+        XCTAssertEqual(section.recent.map(\.id), newestFirst.prefix(3).map(\.id))
+        XCTAssertEqual(library.workouts.count, 6)
+        library.delete(newestFirst[0].id)
+        XCTAssertEqual(section.recent.map(\.id), newestFirst.dropFirst().prefix(3).map(\.id))
+        for remaining in library.workouts { library.delete(remaining.id) }
+        XCTAssertTrue(section.recent.isEmpty)
+    }
+
+    @MainActor
     func testLibraryKeepsWorkoutsAndNames() throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "\(UUID())")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -311,7 +327,10 @@ final class WatchNotificationsTests: XCTestCase {
 
         let notifications = WatchNotifications()
         var sent: [String] = []
-        notifications.send = { sent.append(String(decoding: $0, as: UTF8.self)) }
+        notifications.send = {
+            sent.append(String(decoding: $0, as: UTF8.self))
+            return true
+        }
         notifications.receive(try json(Data(example.utf8)))
         notifications.setPopsUp(false)
         notifications.setShowsFullText(false)
@@ -326,6 +345,87 @@ final class WatchNotificationsTests: XCTestCase {
         XCTAssertEqual(notifications.rules?.hidesDetails, true)
     }
 
+    func testAddsBeforeFirstNotificationAndWaitsForTheWatch() throws {
+        let notifications = WatchNotifications()
+        var sent: [Data] = []
+        notifications.send = { sent.append($0); return true }
+        notifications.receive(["apps": [], "new": "off", "manageApps": true, "revision": 1])
+        let icon = try XCTUnwrap(URL(string: "https://is1-ssl.mzstatic.com/image.png"))
+        let app = NotificationApp(id: "com.example.mail", name: "Example Mail", artwork: icon)
+
+        XCTAssertTrue(notifications.add(app, mode: .silent))
+        XCTAssertEqual(notifications.rules?.apps, [])
+        XCTAssertTrue(notifications.savingApp)
+        let request = try json(XCTUnwrap(sent.first))
+        XCTAssertEqual(request["t"] as? String, "alert")
+        XCTAssertEqual(request["action"] as? String, "add")
+        XCTAssertEqual(request["app"] as? String, app.id)
+        XCTAssertEqual(request["mode"] as? String, "silent")
+        XCTAssertEqual(request["name"] as? String, app.name)
+        XCTAssertEqual(request["icon"] as? String, icon.absoluteString)
+
+        notifications.receive([
+            "apps": [[app.id, app.name, "silent"]], "new": "off", "manageApps": true,
+            "icons": [app.id: icon.absoluteString], "revision": 3
+        ])
+        XCTAssertTrue(notifications.savingApp)
+        var older: [String: Any] = ["apps": [], "new": "off", "manageApps": true, "revision": 2, "ok": true]
+        older["edit"] = try XCTUnwrap(request["edit"] as? Int)
+        notifications.receive(older)
+        XCTAssertEqual(notifications.rules?.apps, [.init(id: app.id, name: app.name, mode: .silent, artwork: icon)])
+        XCTAssertFalse(notifications.savingApp)
+    }
+
+    func testRemoveWaitsForTheWatchAndTheNextNotificationCanBringTheAppBack() throws {
+        let notifications = WatchNotifications()
+        var sent: [Data] = []
+        notifications.send = { sent.append($0); return true }
+        let app = "com.example.shop"
+        notifications.receive(["apps": [[app, "Shop", "off"]], "new": "silent", "manageApps": true, "revision": 1])
+
+        notifications.remove(app)
+        XCTAssertEqual(notifications.rules?.apps.first?.mode, .off)
+        let request = try json(XCTUnwrap(sent.first))
+        XCTAssertEqual(request["action"] as? String, "remove")
+        XCTAssertEqual(request["app"] as? String, app)
+        XCTAssertNil(request["mode"])
+
+        notifications.receive([
+            "apps": [], "new": "silent", "manageApps": true, "revision": 2,
+            "edit": try XCTUnwrap(request["edit"] as? Int), "ok": true
+        ])
+        XCTAssertEqual(notifications.rules?.apps, [])
+        notifications.receive(["apps": [[app, "Shop", "silent"]], "new": "silent", "manageApps": true, "revision": 3])
+        XCTAssertEqual(notifications.rules?.apps.first?.mode, .silent)
+    }
+
+    func testOldWatchCanStillBlockApps() throws {
+        let notifications = WatchNotifications()
+        var sent: [Data] = []
+        notifications.send = { sent.append($0); return true }
+        notifications.receive(try json(Data(example.utf8)))
+        XCTAssertEqual(notifications.rules?.canManageApps, false)
+        XCTAssertFalse(notifications.add(.init(id: "com.example.mail", name: "Example Mail"), mode: .buzz))
+        notifications.remove("net.whatsapp.WhatsApp")
+        XCTAssertTrue(sent.isEmpty)
+
+        notifications.set(.off, for: "net.whatsapp.WhatsApp")
+        let block = try json(XCTUnwrap(sent.first))
+        XCTAssertEqual(block["app"] as? String, "net.whatsapp.WhatsApp")
+        XCTAssertEqual(block["mode"] as? String, "off")
+        XCTAssertNil(block["action"])
+    }
+
+    func testAppStoreQueryContainsOnlyTypedTextAndFixedParameters() throws {
+        XCTAssertNil(NotificationApp.searchURL("  "))
+        let url = try XCTUnwrap(NotificationApp.searchURL(" Café A+B & C "))
+        let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        XCTAssertEqual(url.host, "itunes.apple.com")
+        XCTAssertEqual(Set(query.map(\.name)), ["term", "entity", "limit"])
+        XCTAssertEqual(query.first(where: { $0.name == "term" })?.value, "Café A+B & C")
+        XCTAssertTrue(url.absoluteString.contains("%2B"))
+    }
+
     func testReadsTheVibrationPattern() throws {
         XCTAssertNil(AlertRules(try json(Data(example.utf8)))?.pattern)
         let with = #"{"apps":[],"new":"buzz","unlocked":false,"pattern":"triple"}"#
@@ -338,7 +438,10 @@ final class WatchNotificationsTests: XCTestCase {
     func testTellsTheWatchOnlyWhatChanged() throws {
         let notifications = WatchNotifications()
         var sent: [String] = []
-        notifications.send = { sent.append(String(decoding: $0, as: UTF8.self)) }
+        notifications.send = {
+            sent.append(String(decoding: $0, as: UTF8.self))
+            return true
+        }
         notifications.receive(try json(Data(example.utf8)))
         notifications.set(.silent, for: "net.whatsapp.WhatsApp")
         notifications.setNewApps(.off)

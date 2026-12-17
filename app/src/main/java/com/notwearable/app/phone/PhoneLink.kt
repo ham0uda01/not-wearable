@@ -15,7 +15,14 @@ import com.notwearable.app.complication.Complications
 import com.notwearable.app.health.BedtimeAlarm
 import com.notwearable.app.health.GoalSettings
 import com.notwearable.app.health.HealthAlertSettings
+import com.notwearable.app.MainActivity
 import com.notwearable.app.health.HealthGattServer
+import com.notwearable.app.health.HealthMeasurementSettings
+import com.notwearable.app.health.HeartRateService
+import com.notwearable.app.health.SamsungHealthSettings
+import com.notwearable.app.health.StressCapture
+import com.notwearable.app.health.HealthRecorder
+import com.notwearable.app.health.HealthStore
 import com.notwearable.app.health.PhoneDay
 import com.notwearable.app.health.WellnessStore
 import com.notwearable.app.health.WellnessSync
@@ -42,9 +49,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -64,7 +72,8 @@ object PhoneLink {
     private const val KEY_WEATHER = "weather"
     private const val KEY_CITIES = "cities"
     private const val KEY_AGENDA = "agenda"
-    private const val KEY_VERSE = "verse"
+    private const val LEGACY_VERSE = "verse"
+    private const val KEY_REMOVED_VERSE = "removed_verse"
     private const val KEY_SHORTCUTS = "shortcuts"
     private const val KEY_MAX_HEART_RATE = "max_heart_rate"
     private const val DEFAULT_MAX_HEART_RATE = 190
@@ -116,10 +125,6 @@ object PhoneLink {
     private val _agenda = MutableStateFlow<Agenda?>(null)
     val agenda: StateFlow<Agenda?> = _agenda.asStateFlow()
 
-    private val _verse = MutableStateFlow<Verse?>(null)
-    /** Today's verse from the Quran, or the last one the iPhone sent. */
-    val verse: StateFlow<Verse?> = _verse.asStateFlow()
-
     private val _maxHeartRate = MutableStateFlow(DEFAULT_MAX_HEART_RATE)
     val maxHeartRate: StateFlow<Int> = _maxHeartRate.asStateFlow()
 
@@ -165,6 +170,7 @@ object PhoneLink {
     fun init(context: Context) {
         app = context.applicationContext
         BudsRemote.init(app)
+        HealthMeasurementSettings.init(app)
         _maxHeartRate.value = prefs.getInt(KEY_MAX_HEART_RATE, DEFAULT_MAX_HEART_RATE)
         _stepGoal.value = prefs.getInt(KEY_STEP_GOAL, DEFAULT_STEP_GOAL)
         _units.value = Units.of(prefs.getString(KEY_UNITS, null)) ?: Units.default(app)
@@ -172,7 +178,11 @@ object PhoneLink {
         _weather.value = saved(KEY_WEATHER, Weather::parse)
         _cities.value = saved(KEY_CITIES, Weather::parseCities).orEmpty()
         _agenda.value = saved(KEY_AGENDA, Agenda::parse)
-        _verse.value = saved(KEY_VERSE, Verse::parse)
+        if (!prefs.getBoolean(KEY_REMOVED_VERSE, false) || prefs.contains(LEGACY_VERSE)) {
+            // An already posted Morning Summary may still contain the old text.
+            Morning.clearNotification(app)
+            prefs.edit().remove(LEGACY_VERSE).putBoolean(KEY_REMOVED_VERSE, true).apply()
+        }
         _shortcuts.value = saved(KEY_SHORTCUTS, ::shortcutNames).orEmpty()
         AgendaActions.init(app, ::sendAction)
         val quiet = object : BroadcastReceiver() {
@@ -189,9 +199,16 @@ object PhoneLink {
             Context.RECEIVER_NOT_EXPORTED
         )
         scope.launch {
-            AppAlerts.rules.distinctUntilChangedBy { it.copy(seen = emptySet()) }.drop(1).collect {
+            AppAlerts.rules.drop(1).collect {
                 sendAlertRules()
                 NotificationSpeech.conditionsChanged()
+            }
+        }
+        scope.launch {
+            combine(HealthMeasurementSettings.state, HeartRateService.status, HealthRecorder.enabled) { settings, status, enabled ->
+                Triple(settings, status, enabled)
+            }.drop(1).collect {
+                if (measurementPhone && connected.value) sendWatchOptions()
             }
         }
         PersonalLink.init(app)
@@ -280,13 +297,22 @@ object PhoneLink {
     /** Is the iPhone unlocked, so most likely in someone's hands? False when it doesn't say. */
     suspend fun isPhoneUnlocked(): Boolean = connected.value && unlocked.ask() == true
 
+    private val alertsRevision = AtomicLong()
+
     /** Which apps buzz, for the iPhone's settings. */
-    fun sendAlertRules() {
+    fun sendAlertRules(edit: Int? = null, ok: Boolean = true) {
         if (!connected.value) return
-        val rules = AppAlerts.rules.value
         val apps = JSONArray()
-        for ((id, name) in AppNameResolver.knownApps(app)) {
-            apps.put(JSONArray().put(id).put(name).put(rules.modeOf(id).code))
+        val icons = JSONObject()
+        val revision: Long
+        val rules = synchronized(AppAlerts) {
+            revision = alertsRevision.incrementAndGet()
+            val current = AppAlerts.rules.value
+            for (item in AppAlerts.listedApps(current, AppNameResolver.knownApps(app))) {
+                apps.put(JSONArray().put(item.id).put(item.name).put(item.mode.code))
+                AppNameResolver.artwork(app, item.id)?.let { icons.put(item.id, it) }
+            }
+            current
         }
         send("alerts") {
             put("apps", apps)
@@ -296,9 +322,17 @@ object PhoneLink {
             put("full", rules.fullText)
             put("hide", rules.hideDetails)
             put("pattern", SettingsManager(app).currentVibrationPattern.code)
+            put(AppAlerts.MANAGE_APPS, true)
+            put("revision", revision)
+            if (icons.length() > 0) put("icons", icons)
+            if (edit != null) {
+                put("edit", edit)
+                put("ok", ok)
+            }
         }
     }
 
+    @Volatile private var measurementPhone = false
     private val optionsRevision = AtomicLong()
     private fun sendWatchOptions(id: Int? = null) = send(WatchOptions.STATE) {
         put("revision", optionsRevision.incrementAndGet())
@@ -349,6 +383,8 @@ object PhoneLink {
             put("dnd", quiet)
             put("dndAllowed", allowed)
             put("medicalCard", true)
+            // This watch can pass settings on to the Buds
+            put("budsRelay", true)
         }
     }
 
@@ -357,7 +393,7 @@ object PhoneLink {
         if (!connected.value || !Backup.hasAsked(app)) return
         scope.launch {
             sendingBackup.withLock {
-                val snapshot = Backup.changed(app) ?: return@withLock
+                val snapshot = synchronized(AppAlerts) { Backup.changed(app) } ?: return@withLock
                 val message = JSONObject().put("t", "backup").put("prefs", snapshot).toString().toByteArray()
                 if (HealthGattServer.instance?.sendMessage(message) == true) Backup.markSent(app, snapshot)
             }
@@ -402,6 +438,7 @@ object PhoneLink {
         BudsRemote.onConnected(on)
         Log.i(TAG, "iPhone app ${if (on) "listening" else "gone"}")
         if (!on) {
+            measurementPhone = false
             joiner.reset()
             _transferring.value = false
             _phoneRinging.value = false
@@ -442,12 +479,14 @@ object PhoneLink {
 
     private fun handle(json: JSONObject) {
         val kind = json.getString("t")
+        if (kind == LEGACY_VERSE) return
         // Personal health messages are excluded from logging.
         if (kind != "cam" && !PersonalLink.owns(kind)) Log.i(TAG, "Received '$kind'")
         if (PersonalLink.handle(kind, json)) return
         when (kind) {
+            HealthSyncMessage.REQUEST -> HealthSyncMessage.parse(json)?.let(::healthSync)
             "hello" -> {
-                if (!json.optBoolean("buds")) BudsRemote.phoneHasNoBudsSupport()
+                if (json.optBoolean("buds")) BudsRemote.report() else BudsRemote.phoneHasNoBudsSupport()
                 json.optInt("maxHR").takeIf { it in 100..230 }?.let {
                     _maxHeartRate.value = it
                     prefs.edit().putInt(KEY_MAX_HEART_RATE, it).apply()
@@ -487,7 +526,8 @@ object PhoneLink {
                     Complications.updateHealth(app)
                 }
             }
-            "buds", "buds-result" -> BudsRemote.receive(json)
+            "buds", "buds-result", "buds-direct" -> BudsRemote.receive(json)
+            "buds-relay" -> BudsRemote.relay(json)
             "wellack" -> WellnessSync.acknowledge(app, json)
             "acted" -> AgendaActions.answered(json)
             "plan", "planat" -> if (RunPlanStore.get(app).receive(json)) sendPlanProgress()
@@ -495,8 +535,12 @@ object PhoneLink {
             "restore" -> {
                 Backup.markAsked(app)
                 json.optJSONObject("prefs")?.let { saved ->
-                    val count = Backup.restore(app, saved)
+                    val count = synchronized(AppAlerts) {
+                        if (saved.has(AppNameResolver.PREFS_NAME)) AppNameResolver.clearPending()
+                        Backup.restore(app, saved).also { AppAlerts.reload() }
+                    }
                     Log.i(TAG, "Restored $count settings from the iPhone")
+                    sendAlertRules()
                     if (count > 0) {
                         // The vibration choices may be among them
                         SettingsManager(app).createChannels()
@@ -539,7 +583,13 @@ object PhoneLink {
                 val say = WatchDisplay.openFromPhone(app, json.optString("open"), legacy = false)
                 send("displayed") { put("say", say) }
             }
-            WatchOptions.ASK -> sendWatchOptions()
+            WatchOptions.ASK -> {
+                measurementPhone = json.opt("measurement") == true
+                sendWatchOptions()
+            }
+            SamsungHealthSettings.OPEN -> send(SamsungHealthSettings.RESULT) {
+                put("say", SamsungHealthSettings.notifyWatch(app))
+            }
             WatchOptions.SET -> {
                 WatchOptions.apply(app, json)
                 sendWatchOptions(json.opt("id") as? Int)
@@ -554,6 +604,15 @@ object PhoneLink {
             "sound" -> WatchSound.onSet(app, json)
             // One of them was changed on the iPhone
             "alert" -> {
+                if (json.has("action")) {
+                    val edit = AppAlerts.AppEdit.parse(json)
+                    if (edit != null) {
+                        AppAlerts.editApp(app, edit)
+                        if (edit is AppAlerts.AppEdit.Remove) sendWatchOptions()
+                    }
+                    sendAlertRules(json.opt("edit") as? Int, ok = edit != null)
+                    return
+                }
                 val mode = AppMode.of(json.optString("mode"))
                 if (json.has("app") && mode != null) AppAlerts.setMode(json.getString("app"), mode)
                 AppMode.of(json.optString("new"))?.let(AppAlerts::setNewApps)
@@ -582,10 +641,6 @@ object PhoneLink {
                 _cities.value = Weather.parseCities(json)
                 prefs.edit().putString(KEY_CITIES, json.toString()).apply()
             }
-            "verse" -> {
-                _verse.value = Verse.parse(json)
-                prefs.edit().putString(KEY_VERSE, json.toString()).apply()
-            }
             "agenda" -> {
                 _agenda.value = Agenda.parse(json)
                 prefs.edit().putString(KEY_AGENDA, json.toString()).apply()
@@ -596,11 +651,11 @@ object PhoneLink {
             // Turned off on the iPhone: don't keep showing what it was
             "forget" -> {
                 val what = json.getString("what")
+                if (what == LEGACY_VERSE) return
                 prefs.edit().remove(what).apply()
                 if (what == KEY_WEATHER) _weather.value = null
                 if (what == KEY_CITIES) _cities.value = emptyList()
                 if (what == KEY_AGENDA) _agenda.value = null
-                if (what == KEY_VERSE) _verse.value = null
                 updateGlances()
             }
             "cam" -> if (_camera.value != Camera.OFF) {
@@ -610,6 +665,47 @@ object PhoneLink {
                     "tap" -> Camera.TAP_PHONE
                     "denied" -> Camera.NOT_ALLOWED
                     else -> Camera.WAITING
+                }
+            }
+        }
+    }
+
+    private fun healthSync(request: HealthSyncMessage.Request) {
+        scope.launch {
+            var finishOnWatch: String? = null
+            if (request.turnOn) {
+                if (HealthRecorder.missingPermissions(app).isEmpty()) {
+                    HealthRecorder.setEnabled(app, true)
+                    HealthRecorder.apply(app)
+                    ActivityTileService.requestUpdate(app)
+                    Complications.updateHealth(app)
+                } else {
+                    finishOnWatch = withContext(Dispatchers.Main) { MainActivity.openHealthFromPhone(app) }
+                }
+            }
+            val store = HealthStore.get(app)
+            val status = runCatching { store.syncStatus() }.getOrElse {
+                Log.w(TAG, "Couldn't read the health store", it)
+                null
+            }
+            send(HealthSyncMessage.STATUS) {
+                put("id", request.id)
+                put("store", store.storeId)
+                put("recording", HealthRecorder.isEnabled(app))
+                put("missing", JSONArray(HealthRecorder.missingPermissions(app)))
+                put("problem", HealthRecorder.currentProblem(app))
+                put("finish", finishOnWatch)
+                put("stress", JSONObject().put("available", StressCapture.available)
+                    .put("status", StressCapture.problem(app) ?: StressCapture.status.value))
+                if (status == null) {
+                    put("storeProblem", "The watch couldn't read its health records.")
+                } else {
+                    put("storeProblem", store.writeProblem)
+                    put("waiting", status.waiting)
+                    if (status.ackedAt > 0) put("synced", status.ackedAt)
+                    put("latest", JSONObject().apply {
+                        for ((type, time) in status.latest) put(type.code.toString(), time)
+                    })
                 }
             }
         }

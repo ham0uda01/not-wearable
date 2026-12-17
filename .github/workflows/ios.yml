@@ -58,10 +58,10 @@ jobs:
           xcrun simctl install "$SIM" "$RUNNER_TEMP/sim/Build/Products/Debug-iphonesimulator/NotWearable.app"
           for look in light dark; do
             xcrun simctl ui "$SIM" appearance $look
-            for screen in home steps heart details workouts workout graphs records routes watch settings buds widget; do
+            for screen in home summary steps heart details workouts workout graphs records routes watch settings buds widget; do
               xcrun simctl launch --terminate-running-process "$SIM" com.notwearable.app -demo $screen
               # Maps take a while to load
-              case $screen in workouts|workout|routes) sleep 15;; *) sleep 6;; esac
+              case $screen in summary|workouts|workout|routes) sleep 15;; *) sleep 6;; esac
               xcrun simctl io "$SIM" screenshot "$RUNNER_TEMP/screens/$screen-$look.png"
             done
           done

@@ -19,6 +19,16 @@ final class WatchLink: NSObject, ObservableObject {
     /// What Health counted, the iPhone's steps among it. Empty when it isn't used.
     @Published private(set) var counts = HealthCounts()
     @Published private(set) var isSyncing = false
+    @Published private(set) var healthStatus: HealthSyncStatus?
+    @Published private(set) var healthSyncIssue: String?
+    @Published private(set) var healthStatusIssue: String?
+    @Published private(set) var healthUpdatesMissing = false
+    @Published private(set) var healthSetupMessage: String?
+    @Published private(set) var turningOnRecording = false
+    @Published private var status: SyncProtocol.Status?
+
+    var recording: Bool? { status?.isRecording }
+    var supportsHealthSync: Bool? { status?.supportsHealthSync }
     /// The watch app takes messages: false with an older one.
     @Published private(set) var canTalk = false
     let health = HealthExporter()
@@ -44,9 +54,26 @@ final class WatchLink: NSObject, ObservableObject {
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var characteristics: [CBUUID: CBCharacteristic] = [:]
-    private var incoming: [HealthRecord] = []
-    private var status: SyncProtocol.Status?
+    private enum HealthWrite {
+        case read
+        case ack(storeId: UInt64, id: UInt32)
+    }
+
+    private var transfer: HealthTransfer?
     private var transferTimeout: Task<Void, Never>?
+    private var controlWrite: HealthWrite?
+    private var controlTimeout: Task<Void, Never>?
+    private var confirmedAck: UInt32 = 0
+    private var nextToken: UInt16 = 0
+    private var healthRetries = 0
+    private var healthBlocked = false
+    private var healthReconnectRequested = false
+    private var retryTask: Task<Void, Never>?
+    private var resettingDataNotify = false
+    private var awaitingHealthStatus = false
+    private var needsHealthExport = false
+    private var healthRequestId = 0
+    private var healthReplyTimeout: Task<Void, Never>?
     private var search: Task<Void, Never>?
 
     private static let peripheralKey = "peripheral"
@@ -86,13 +113,15 @@ final class WatchLink: NSObject, ObservableObject {
             }
             return
         }
-        if let status = characteristics[SyncProtocol.status] { peripheral.readValue(for: status) }
+        if let status = characteristics[SyncProtocol.status] {
+            if healthUpdatesMissing { peripheral.setNotifyValue(true, for: status) }
+            peripheral.readValue(for: status)
+        }
         if let details = characteristics[SyncProtocol.details] { peripheral.readValue(for: details) }
     }
 
     func turnOnHealth() async {
         await health.turnOn()
-        await health.export(archive, watch: details?.model)
         await onSaved?()
     }
 
@@ -145,8 +174,12 @@ final class WatchLink: NSObject, ObservableObject {
         if let peripheral {
             peripheral.delegate = self
             link = .connecting
-            // Never times out: iOS connects whenever the watch is near, also in the background
-            central.connect(peripheral)
+            if peripheral.state == .connected {
+                peripheral.discoverServices(Self.services)
+            } else {
+                // Never times out: iOS connects whenever the watch is near, also in the background
+                central.connect(peripheral)
+            }
         } else {
             link = .searching
             searchAgainSoon()
@@ -168,7 +201,23 @@ final class WatchLink: NSObject, ObservableObject {
         outbox = []
         isWriting = false
         joiner = Framing.Joiner()
+        status = nil
+        healthStatus = nil
+        healthSetupMessage = nil
+        healthReplyTimeout?.cancel()
+        healthReplyTimeout = nil
+        turningOnRecording = false
+        healthStatusIssue = nil
+        healthUpdatesMissing = false
+        controlWrite = nil
+        controlTimeout?.cancel()
+        confirmedAck = 0
+        retryTask?.cancel()
+        retryTask = nil
+        resettingDataNotify = false
+        awaitingHealthStatus = false
         endTransfer()
+        exportHealthIfNeeded()
     }
 
     // MARK: Messages
@@ -198,10 +247,92 @@ final class WatchLink: NSObject, ObservableObject {
         }
     }
 
-    // MARK: Syncing
+    // MARK: Health status and recording
+
+    func refreshHealthStatus() { askHealthStatus(turnOn: false) }
+
+    func turnOnRecording() { askHealthStatus(turnOn: true) }
+
+    private func askHealthStatus(turnOn: Bool) {
+        guard supportsHealthSync == true, canTalk else { return }
+        if turnOn {
+            guard !turningOnRecording else { return }
+        } else {
+            guard healthReplyTimeout == nil else { return }
+        }
+        healthRequestId = healthRequestId == Int(Int32.max) ? 1 : healthRequestId + 1
+        guard send(HealthSyncStatus.request(id: healthRequestId, turnOn: turnOn)) else { return }
+        turningOnRecording = turnOn
+        if turnOn {
+            healthStatusIssue = nil
+            healthSetupMessage = nil
+        }
+        healthReplyTimeout?.cancel()
+        healthReplyTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(turnOn ? 35 : 15))
+            guard !Task.isCancelled, let self else { return }
+            self.healthReplyTimeout = nil
+            self.turningOnRecording = false
+            self.healthStatusIssue = turnOn
+                ? "The watch didn't confirm. Check Record Health on the watch."
+                : "The watch didn't send health details."
+        }
+    }
+
+    private func handle(_ reply: HealthSyncStatus) {
+        guard healthReplyTimeout != nil, reply.id == healthRequestId,
+              var current = status, current.storeId == reply.store else { return }
+        healthReplyTimeout?.cancel()
+        healthReplyTimeout = nil
+        turningOnRecording = false
+        healthStatusIssue = nil
+        healthStatus = reply
+        healthSetupMessage = reply.finish ?? healthSetupMessage
+        current.isRecording = reply.recording
+        status = current
+        if reply.recording, reply.finish == nil { healthSetupMessage = nil }
+        refresh()
+    }
+
+    func syncHealthNow() {
+        healthRetries = 0
+        healthBlocked = false
+        needsHealthExport = true
+        exportHealthIfNeeded()
+        refreshHealthStatus()
+        guard link == .connected else { refresh(); return }
+        if !isSyncing, controlWrite == nil,
+           healthSyncIssue != nil || healthUpdatesMissing || characteristics[SyncProtocol.data]?.isNotifying != true {
+            recoverHealthSync(healthSyncIssue ?? "Restoring the health connection.")
+        } else {
+            refresh()
+        }
+    }
+
+    // MARK: Health transfers
 
     private func handle(_ new: SyncProtocol.Status) {
+        if awaitingHealthStatus, characteristics[SyncProtocol.data]?.isNotifying == true, !resettingDataNotify {
+            awaitingHealthStatus = false
+            endTransfer()
+        }
+        if status?.storeId != new.storeId {
+            endTransfer()
+            confirmedAck = 0
+            if status != nil || archive.storeId != new.storeId {
+                healthRetries = 0
+                healthBlocked = false
+                healthSyncIssue = nil
+                healthStatus = nil
+                healthStatusIssue = nil
+                healthSetupMessage = nil
+                healthReplyTimeout?.cancel()
+                healthReplyTimeout = nil
+                turningOnRecording = false
+            }
+        }
         status = new
+        if new.isRecording, healthStatus?.finish == nil { healthSetupMessage = nil }
         var snapshot = watch ?? WatchSnapshot()
         snapshot.battery = new.battery
         snapshot.isCharging = new.isCharging
@@ -216,62 +347,159 @@ final class WatchLink: NSObject, ObservableObject {
         watch = snapshot
         snapshot.save()
         if changed { WidgetCenter.shared.reloadTimelines(ofKind: WatchSnapshot.widgetKind) }
-        requestRecords()
+        if selectHealthStore(new.storeId) { requestRecords() }
         onStatus?()
     }
 
-    private func requestRecords() {
-        guard let status, !isSyncing, let peripheral,
-              let control = characteristics[SyncProtocol.control],
-              characteristics[SyncProtocol.data]?.isNotifying == true else { return }
-        archive.use(storeId: status.storeId)
-        guard status.newestId > archive.lastId else { return }
-        isSyncing = true
-        incoming = []
-        keepTransferAlive()
-        peripheral.writeValue(SyncProtocol.readAfter(archive.lastId), for: control, type: .withResponse)
+    private func selectHealthStore(_ storeId: UInt64) -> Bool {
+        guard archive.storeId != storeId else { return true }
+        guard retryTask == nil, !healthBlocked else { return false }
+        guard archive.retainForHealth() else {
+            recoverHealthSync("Couldn't keep the previous watch's health records on this iPhone.")
+            return false
+        }
+        var replacement = archive
+        replacement.use(storeId: storeId)
+        guard replacement.add([], upTo: 0) else {
+            recoverHealthSync("Couldn't save the watch's health data on this iPhone.")
+            return false
+        }
+        archive = replacement
+        return true
     }
 
-    /// Gives up on a transfer that stopped halfway; the next status starts it again.
-    private func keepTransferAlive() {
+    private func requestRecords() {
+        guard let status, !healthBlocked, retryTask == nil, !resettingDataNotify, !awaitingHealthStatus,
+              controlWrite == nil, transfer == nil, let peripheral,
+              let control = characteristics[SyncProtocol.control],
+              characteristics[SyncProtocol.data]?.isNotifying == true else { return }
+
+        guard selectHealthStore(status.storeId) else { return }
+        let ack = min(archive.lastId, status.newestId)
+        if ack > max(status.ackedId, confirmedAck) {
+            let value = status.supportsHealthSync
+                ? SyncProtocol.acknowledge(ack, storeId: status.storeId) : SyncProtocol.acknowledge(ack)
+            writeHealth(value, as: .ack(storeId: status.storeId, id: ack), to: control, on: peripheral)
+            return
+        }
+        guard status.newestId > archive.lastId else {
+            healthSyncIssue = nil
+            healthRetries = 0
+            exportHealthIfNeeded()
+            return
+        }
+        nextToken &+= 1
+        let next = HealthTransfer(
+            storeId: status.storeId, after: archive.lastId, token: status.supportsHealthSync ? nextToken : nil
+        )
+        transfer = next
+        isSyncing = true
+        watchForStall("Health sync stopped. Retrying…")
+        writeHealth(next.request, as: .read, to: control, on: peripheral)
+    }
+
+    private func writeHealth(
+        _ value: Data, as operation: HealthWrite, to control: CBCharacteristic, on peripheral: CBPeripheral
+    ) {
+        controlWrite = operation
+        peripheral.writeValue(value, for: control, type: .withResponse)
+        controlTimeout?.cancel()
+        controlTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, let self else { return }
+            self.recoverHealthSync("The watch didn't confirm the health transfer.", reconnect: true)
+        }
+    }
+
+    private func watchForStall(_ message: String) {
         transferTimeout?.cancel()
         transferTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(15))
-            guard !Task.isCancelled else { return }
-            self?.endTransfer()
+            guard !Task.isCancelled, let self else { return }
+            self.recoverHealthSync(message, reconnect: self.controlWrite != nil)
         }
     }
 
     private func endTransfer() {
         transferTimeout?.cancel()
+        transfer = nil
         isSyncing = false
-        incoming = []
+    }
+
+    private func recoverHealthSync(_ reason: String, reconnect: Bool = false) {
+        endTransfer()
+        exportHealthIfNeeded()
+        guard retryTask == nil else { return }
+        healthSyncIssue = reason
+        if healthRetries >= 2 {
+            healthBlocked = true
+            if reconnect { reconnectForHealth() }
+            return
+        }
+        healthRetries += 1
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.retryTask = nil
+            guard let peripheral = self.peripheral, self.link == .connected else { return }
+            if reconnect {
+                self.reconnectForHealth()
+                return
+            }
+            guard let data = self.characteristics[SyncProtocol.data] else { return }
+            self.resettingDataNotify = data.isNotifying
+            self.awaitingHealthStatus = true
+            peripheral.setNotifyValue(!data.isNotifying, for: data)
+            self.watchForStall("The watch's health connection didn't respond.")
+        }
+    }
+
+    private func reconnectForHealth() {
+        guard let central, let peripheral else { return }
+        healthReconnectRequested = true
+        central.cancelPeripheralConnection(peripheral)
     }
 
     private func handle(_ frame: SyncProtocol.Frame) {
-        guard isSyncing else { return }
-        switch frame {
-        case .records(let records):
-            incoming += records
-            keepTransferAlive()
-        case .end(let id):
-            let saved = archive.add(incoming, upTo: id)
+        guard var current = transfer, let status else { return }
+        switch current.receive(frame, storeId: status.storeId) {
+        case .ignored:
+            break
+        case .receiving:
+            transfer = current
+            watchForStall("Health sync stopped before all records arrived.")
+        case .incomplete:
+            recoverHealthSync("Some health records didn't arrive.")
+        case .finished(let id, let records):
             endTransfer()
-            guard saved else { return }
-            if let peripheral, let control = characteristics[SyncProtocol.control] {
-                peripheral.writeValue(SyncProtocol.acknowledge(id), for: control, type: .withResponse)
+            // Older watches could advertise ids they never stored. Don't request the same empty range in a loop.
+            guard id > current.after else {
+                healthSyncIssue = "The watch reported records it couldn't send. Try Sync Now."
+                exportHealthIfNeeded()
+                return
             }
-            // Woken in the background there are only seconds; ask for enough to finish saving
-            let background = UIApplication.shared.beginBackgroundTask()
+            guard archive.add(records, upTo: id) else {
+                recoverHealthSync("Couldn't save the watch's health data on this iPhone.")
+                return
+            }
+            healthRetries = 0
+            healthSyncIssue = nil
+            needsHealthExport = true
             onRecords?()
-            Task {
-                await health.export(archive, watch: details?.model)
-                requestRecords()
-                if !isSyncing { await onSaved?() }
-                UIApplication.shared.endBackgroundTask(background)
-            }
+            requestRecords()
         }
     }
+
+    private func exportHealthIfNeeded() {
+        guard needsHealthExport else { return }
+        needsHealthExport = false
+        let background = UIApplication.shared.beginBackgroundTask()
+        Task {
+            await onSaved?()
+            UIApplication.shared.endBackgroundTask(background)
+        }
+    }
+
 }
 
 // MARK: - CoreBluetooth
@@ -289,6 +517,7 @@ extension WatchLink: @preconcurrency CBCentralManagerDelegate {
             }
         case .unauthorized:
             link = .notAllowed
+            forgetLink()
         default:
             link = .bluetoothOff
             forgetLink()
@@ -317,6 +546,11 @@ extension WatchLink: @preconcurrency CBCentralManagerDelegate {
     func centralManager(
         _ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?
     ) {
+        if !healthReconnectRequested {
+            healthRetries = 0
+            healthBlocked = false
+        }
+        healthReconnectRequested = false
         forgetLink()
         link = .connecting
         onConnection?(false)
@@ -327,10 +561,12 @@ extension WatchLink: @preconcurrency CBCentralManagerDelegate {
 extension WatchLink: @preconcurrency CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard let service = peripheral.services?.first(where: { $0.uuid == SyncProtocol.service }) else {
-            // Not Wearable isn't running on the watch (yet): didModifyServices tells when it is
+            // After an update the watch can take a moment to publish the service again.
             link = .searching
+            searchAgainSoon()
             return
         }
+        search?.cancel()
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.peripheralKey)
         peripheral.discoverCharacteristics(nil, for: service)
     }
@@ -339,6 +575,8 @@ extension WatchLink: @preconcurrency CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidated: [CBService]) {
         guard characteristics.isEmpty || invalidated.contains(where: { $0.uuid == SyncProtocol.service })
         else { return }
+        healthRetries = 0
+        healthBlocked = false
         forgetLink()
         link = .connecting
         peripheral.discoverServices(Self.services)
@@ -351,7 +589,12 @@ extension WatchLink: @preconcurrency CBPeripheralDelegate {
             characteristics[characteristic.uuid] = characteristic
         }
         guard let status = characteristics[SyncProtocol.status],
-              let data = characteristics[SyncProtocol.data] else { return }
+              let data = characteristics[SyncProtocol.data],
+              characteristics[SyncProtocol.control] != nil else {
+            healthSyncIssue = "The watch's health service is unavailable."
+            searchAgainSoon()
+            return
+        }
         link = .connected
         onConnection?(true)
         peripheral.setNotifyValue(true, for: data)
@@ -363,15 +606,55 @@ extension WatchLink: @preconcurrency CBPeripheralDelegate {
     func peripheral(
         _ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?
     ) {
-        if characteristic.uuid == SyncProtocol.data { requestRecords() }
-        if characteristic.uuid == SyncProtocol.fromWatch {
+        guard characteristics[characteristic.uuid] === characteristic else { return }
+        switch characteristic.uuid {
+        case SyncProtocol.data:
+            if error != nil {
+                resettingDataNotify = false
+                recoverHealthSync("The iPhone couldn't subscribe to watch health data.")
+            } else if resettingDataNotify && !characteristic.isNotifying {
+                resettingDataNotify = false
+                peripheral.setNotifyValue(true, for: characteristic)
+            } else if characteristic.isNotifying {
+                resettingDataNotify = false
+                if awaitingHealthStatus {
+                    if let status = characteristics[SyncProtocol.status] {
+                        if !status.isNotifying { peripheral.setNotifyValue(true, for: status) }
+                        peripheral.readValue(for: status)
+                    }
+                } else {
+                    requestRecords()
+                }
+            } else {
+                recoverHealthSync("The watch health data subscription was lost.")
+            }
+        case SyncProtocol.status:
+            healthUpdatesMissing = error != nil || !characteristic.isNotifying
+        case SyncProtocol.fromWatch:
             let isNew = characteristic.isNotifying && !canTalk
             canTalk = characteristic.isNotifying
             if isNew { onReady?() }
+        default:
+            break
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard characteristics[characteristic.uuid] === characteristic else { return }
+        if characteristic.uuid == SyncProtocol.control {
+            guard let operation = controlWrite else { return }
+            controlWrite = nil
+            controlTimeout?.cancel()
+            if error != nil {
+                recoverHealthSync("The watch refused the health transfer.")
+                return
+            }
+            if case .ack(let storeId, let id) = operation, status?.storeId == storeId {
+                confirmedAck = max(confirmedAck, id)
+            }
+            requestRecords()
+            return
+        }
         guard characteristic.uuid == SyncProtocol.toWatch else { return }
         isWriting = false
         // The rest of a broken message would be of no use
@@ -386,14 +669,25 @@ extension WatchLink: @preconcurrency CBPeripheralDelegate {
     func peripheral(
         _ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?
     ) {
-        guard error == nil, let value = characteristic.value else { return }
+        guard characteristics[characteristic.uuid] === characteristic else { return }
+        guard error == nil, let value = characteristic.value else {
+            if characteristic.uuid == SyncProtocol.status { recoverHealthSync("Couldn't read health status from the watch.") }
+            if characteristic.uuid == SyncProtocol.data { recoverHealthSync("Couldn't read health data from the watch.") }
+            return
+        }
         switch characteristic.uuid {
         case SyncProtocol.status:
-            if let status = SyncProtocol.parseStatus(value) { handle(status) }
+            if let status = SyncProtocol.parseStatus(value) {
+                handle(status)
+            } else {
+                recoverHealthSync("The watch sent a health status this app couldn't read.")
+            }
         case SyncProtocol.data:
             if let frame = SyncProtocol.parseFrame(value) { handle(frame) }
         case SyncProtocol.fromWatch:
-            if let message = joiner.add(value) { onMessage?(message) }
+            if let message = joiner.add(value) {
+                if let reply = HealthSyncStatus(message) { handle(reply) } else { onMessage?(message) }
+            }
         case SyncProtocol.details:
             if let new = try? JSONDecoder().decode(WatchDetails.self, from: value) {
                 details = new

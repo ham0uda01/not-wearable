@@ -66,7 +66,7 @@ import kotlin.math.cos
 const val WELLNESS_ROUTE = "wellness"
 private const val WATER_ROUTE = "wellness/water"
 private const val FOOD_ROUTE = "wellness/food"
-private const val BREATHE_ROUTE = "wellness/breathe"
+internal const val BREATHE_ROUTE = "wellness/breathe"
 private const val MOOD_ROUTE = "wellness/mood"
 
 /** Water, food, breathing and mood: one list, and a screen for each. */

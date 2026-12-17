@@ -16,6 +16,9 @@
     <string name="service_notification_text">Listening for phone notifications</string>
     <string name="tile_label">iPhone</string>
     <string name="media_app_name">Now Playing</string>
+    <string name="buds_app_name">Buds</string>
+    <string name="music_complication">Now playing</string>
+    <string name="buds_complication">Buds battery</string>
     <string name="buds_tile_label">Buds</string>
     <string name="media_tile_label">Now Playing</string>
     <string name="camera_app_name">Camera Remote</string>

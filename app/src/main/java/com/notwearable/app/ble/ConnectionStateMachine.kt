@@ -302,6 +302,10 @@ class ConnectionStateMachine(
             BleConnectionManager.ConnectionState.NOT_SHARING -> {
                 _state.value = State.NOT_SHARING
                 lastConnectedTimestamp = System.currentTimeMillis()
+                // Newly paired, with Share System Notifications still off: reconnect to it after a restart
+                if (!bondManager.hasPairedPhone()) {
+                    connectionManager.bluetoothDevice?.let(bondManager::rememberConnectedPhone)
+                }
             }
 
             BleConnectionManager.ConnectionState.READY -> {

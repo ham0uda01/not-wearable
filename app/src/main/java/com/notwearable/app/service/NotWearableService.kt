@@ -371,7 +371,7 @@ class NotWearableService : Service() {
                 ConnectionTileService.requestUpdate(this@NotWearableService)
             }
         }
-        serviceScope.launch { HealthRecorder.apply(this@NotWearableService) }
+        HealthRecorder.scheduleRestore(this)
         // Health alerts: follows the wrist and workouts, and looks for time to move
         healthServer?.let { server -> serviceScope.launch { HealthAlertRunner.run(this@NotWearableService, server.monitor) } }
 
@@ -425,6 +425,10 @@ class NotWearableService : Service() {
                 }
                 .distinctUntilChanged()
                 .collect { MediaTileService.requestUpdate(this@NotWearableService) }
+        }
+        serviceScope.launch {
+            media.state.map { it.title to it.artist }.distinctUntilChanged()
+                .collect { Complications.updateMusic(this@NotWearableService) }
         }
 
         isRunning = true

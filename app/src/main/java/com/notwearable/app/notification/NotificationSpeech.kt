@@ -22,7 +22,7 @@ object NotificationSpeech {
     private const val KEY_HEADPHONES = "read_headphones_only"
     private const val KEY_LANGUAGE = "read_language"
     private const val KEY_SPEED = "read_speed"
-    private const val KEY_APPS = "read_apps"
+    internal const val KEY_APPS = "read_apps"
     private const val ROUTE_CHECK_MS = 150L
     private const val MAX_PENDING_AGE_MS = 5_000L
 

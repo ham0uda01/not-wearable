@@ -40,6 +40,14 @@ struct BudsPicker: View {
                     } footer: {
                         Text("A pair can appear under more than one identity. Open only your case to tell it apart from other pairs with the same name.")
                     }
+                    if buds.needsConnection || (!buds.hasPair && !buds.nearby.contains { $0.systemConnected || $0.connectable == true }) {
+                        Section("If the Controls Stay Gray") {
+                            Text("1. Open Not Wearable on your Galaxy Watch and wait until the watch is connected. The controls then go through it. iPhone 17 and newer need this.")
+                            Text("2. Without a watch: disconnect the earbuds from other phones and computers. In Settings → Bluetooth on this iPhone, forget the earbuds. With them in the open case, hold the case’s pairing button for more than 3 seconds until its light flashes, then pair them again.")
+                            Text("3. Play something so the sound comes from the earbuds, then come back here and tap Search Again.")
+                        }
+                        .font(.subheadline)
+                    }
                     if buds.hasPair {
                         Button("Forget Earbuds", role: .destructive) { forgetting = true }
                     }
@@ -72,15 +80,16 @@ struct BudsPicker: View {
     private func deviceOrder(_ first: BudsLink.Nearby, _ second: BudsLink.Nearby) -> Bool {
         if buds.isSelected(first.id) != buds.isSelected(second.id) { return buds.isSelected(first.id) }
         if first.systemConnected != second.systemConnected { return first.systemConnected }
+        if (first.connectable == false) != (second.connectable == false) { return second.connectable == false }
         return first.label.localizedStandardCompare(second.label) == .orderedAscending
     }
 
     private func description(_ device: BudsLink.Nearby) -> String {
         let state: String
-        if buds.isSelected(device.id) { state = "Selected" }
+        if buds.isSelected(device.id) { state = device.connectable == false && !device.systemConnected ? "Selected · Battery only" : "Selected" }
         else if device.systemConnected { state = "Connected to iPhone" }
         else if device.connectable == true { state = "Connectable" }
-        else if device.connectable == false { state = "Broadcast only" }
+        else if device.connectable == false { state = "Battery only" }
         else { state = "Connectability unknown" }
         return "\(device.label) · \(state)"
     }
@@ -96,7 +105,7 @@ struct BudsAbout: View {
                     LabeledContent("Name", value: buds.name)
                     LabeledContent("Model", value: buds.model.rawValue.isEmpty ? "Unknown" : buds.model.rawValue)
                     LabeledContent("Firmware", value: buds.firmware ?? "Unknown")
-                    LabeledContent("Bluetooth", value: buds.link.rawValue)
+                    LabeledContent("Bluetooth", value: buds.status)
                 }
                 .padding(16)
                 BudsDivider()

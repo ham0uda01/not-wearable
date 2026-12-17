@@ -19,9 +19,14 @@ import com.notwearable.app.ams.AmsMediaManager
 import com.notwearable.app.ble.BleConnectionManager
 import com.notwearable.app.ble.BondManager
 import com.notwearable.app.ble.ConnectionStateMachine
+import com.notwearable.app.phone.BudsFrames
+import com.notwearable.app.phone.BudsMessage
+import com.notwearable.app.phone.BudsRemote
+import com.notwearable.app.phone.BudsTarget
 import com.notwearable.app.phone.PhoneBattery
 import com.notwearable.app.service.NotWearableService
 import com.notwearable.app.settings.SettingsManager
+import com.notwearable.app.ui.screens.BudsScreen
 import com.notwearable.app.ui.screens.HealthScreen
 import com.notwearable.app.ui.screens.HomeScreen
 import com.notwearable.app.ui.screens.LiveWorkoutScreen
@@ -38,6 +43,7 @@ import com.notwearable.app.workout.Units
 import com.notwearable.app.workout.WorkoutRecorder
 import com.notwearable.app.workout.WorkoutStore
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
 
 /**
  * Debug builds only: any screen or tile, as it looks with an iPhone connected.
@@ -51,8 +57,27 @@ class GalleryActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val show = intent.getStringExtra("show") ?: "home"
         if (intent.getBooleanExtra("connected", true)) pretendConnected()
+        pretendBuds()
         if (show.endsWith("TileService")) return showTile(show)
         setContent { NotWearableTheme { Shown(show) } }
+    }
+
+    /** Out of reach, so a tap here sends nothing. */
+    private fun pretendBuds() {
+        val modes = listOf(BudsMessage.Mode.OFF, BudsMessage.Mode.AMBIENT, BudsMessage.Mode.ADAPTIVE, BudsMessage.Mode.ANC)
+        fun options(vararg titles: String) = titles.mapIndexed { index, title ->
+            BudsTarget.Option(title, listOf(BudsFrames.hex(BudsFrames.build(0x78, index))))
+        }
+        BudsRemote.onConnected(true)
+        BudsRemote.receive(BudsMessage.State(BudsMessage.Snapshot(
+            "demo", "Galaxy Buds4 Pro", false, false, 91, 91, 76, modes, BudsMessage.Mode.AMBIENT, 3, 5
+        )).toJson())
+        BudsRemote.receive(JSONObject().put("t", "buds-direct").put("target", BudsTarget("000000000000", 0, listOf(
+            BudsTarget.Control("ancLevel", "Noise cancelling strength", options("1", "2", "3", "4", "5"), 4),
+            BudsTarget.Control("equalizer", "Equalizer", options("Balanced", "Bass Boost", "Smooth", "Dynamic", "Clear", "Treble Boost"), 0),
+            BudsTarget.Control("siren", "Siren Detection", options("Off", "On"), 1),
+            BudsTarget.Control("find", "Find my earbuds", options("Ring", "Stop"), null)
+        )).toJson()))
     }
 
     private fun showTile(name: String) {
@@ -94,9 +119,9 @@ class GalleryActivity : ComponentActivity() {
             "phone" -> com.notwearable.app.ui.screens.PhoneScreen()
             "voice" -> com.notwearable.app.ui.screens.VoiceScreen()
             "shortcuts" -> com.notwearable.app.ui.screens.ShortcutsScreen()
-            "verse" -> com.notwearable.app.ui.screens.VerseScreen()
             "welcome" -> OnboardingScreen { }
             "weather" -> WeatherScreen()
+            "buds" -> BudsScreen()
             "pair" -> PairingScreen({}, {}, {})
             "settings" -> SettingsScreen(SettingsManager(this))
             "health" -> HealthScreen()

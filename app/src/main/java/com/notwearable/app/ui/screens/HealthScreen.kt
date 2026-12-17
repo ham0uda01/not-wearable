@@ -1,5 +1,6 @@
 package com.notwearable.app.ui.screens
 
+import android.Manifest
 import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -12,7 +13,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -20,12 +20,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
 import com.notwearable.app.R
-import com.notwearable.app.health.HealthGattServer
 import com.notwearable.app.health.HealthRecorder
+import com.notwearable.app.health.HealthMeasurementSettings
+import com.notwearable.app.health.HeartRateMode
+import com.notwearable.app.health.HeartRateService
+import com.notwearable.app.health.SamsungHealthSettings
 import com.notwearable.app.health.HealthStore
 import com.notwearable.app.health.HealthSummary
 import com.notwearable.app.phone.PhoneLink
@@ -38,7 +43,6 @@ import com.notwearable.app.ui.components.WatchList
 import com.notwearable.app.ui.theme.NumberStyle
 import com.notwearable.app.ui.theme.SystemColors
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private fun ago(seconds: Long): String = DateUtils.getRelativeTimeSpanString(
@@ -48,7 +52,6 @@ private fun ago(seconds: Long): String = DateUtils.getRelativeTimeSpanString(
 @Composable
 fun HealthScreen(onOpen: (String) -> Unit = {}) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val store = remember { HealthStore.get(context) }
     val revision by store.revision.collectAsState()
     val phoneDay by PhoneLink.phoneDay.collectAsState()
@@ -59,17 +62,27 @@ fun HealthScreen(onOpen: (String) -> Unit = {}) {
     val problem by HealthRecorder.problem.collectAsState()
     val units by PhoneLink.units.collectAsState()
     val goal by PhoneLink.stepGoal.collectAsState()
-    var enabled by remember { mutableStateOf(HealthRecorder.isEnabled(context)) }
+    val setting by HealthRecorder.enabled.collectAsState()
+    val initialSetting = remember { HealthRecorder.isEnabled(context) }
+    val enabled = setting ?: initialSetting
 
+    fun missingForeground() = HealthRecorder.PERMISSIONS.filterNot { HealthRecorder.isGranted(context, it) }
+    var missing by remember { mutableStateOf(missingForeground()) }
     fun backgroundGranted() =
         HealthRecorder.BACKGROUND_PERMISSION?.let { HealthRecorder.isGranted(context, it) } ?: true
     var inBackground by remember { mutableStateOf(backgroundGranted()) }
 
     fun setRecording(on: Boolean) {
         HealthRecorder.setEnabled(context, on)
-        enabled = on
-        HealthGattServer.instance?.monitor?.refreshRecording()
-        scope.launch { HealthRecorder.apply(context.applicationContext) }
+        HealthRecorder.reapply(context)
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        missing = missingForeground()
+        inBackground = backgroundGranted()
+        if (HealthRecorder.isEnabled(context) && HealthRecorder.currentProblem(context) != null) {
+            HealthRecorder.reapply(context)
+        }
     }
 
     val backgroundLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -79,16 +92,18 @@ fun HealthScreen(onOpen: (String) -> Unit = {}) {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (results.values.any { it }) {
-            setRecording(true)
-            // Android only lets an app ask for background access after the normal one
-            if (!backgroundGranted()) backgroundLauncher.launch(HealthRecorder.BACKGROUND_PERMISSION!!)
+        missing = missingForeground()
+        if (enabled || results.values.any { it }) setRecording(true)
+        // Android only lets an app ask for background access after the normal one.
+        if (Manifest.permission.BODY_SENSORS !in missing && !backgroundGranted()) {
+            backgroundLauncher.launch(HealthRecorder.BACKGROUND_PERMISSION!!)
         }
     }
 
     WatchList(if (enabled) null else "Health", SystemColors.Pink) {
         if (enabled) {
-            item { StepRing(health.steps, goal) }
+            if (health.steps > 0) item { StepRing(health.steps, goal) }
+            else item { Footnote("No steps recorded today") }
             if (health.phoneSteps > 0) item { Footnote("%,d counted by your iPhone".format(health.phoneSteps)) }
             item {
                 MetricCard(
@@ -102,12 +117,43 @@ fun HealthScreen(onOpen: (String) -> Unit = {}) {
             }
             item {
                 MetricCard(
-                    "Distance", R.drawable.ic_distance, SystemColors.Teal, units.distance(health.distanceM), units.code
+                    "Distance", R.drawable.ic_distance, SystemColors.Teal,
+                    if (health.distanceM > 0) units.distance(health.distanceM) else "--", units.code
                 )
             }
             if (health.floors > 0) item {
                 MetricCard("Floors", R.drawable.ic_hike, SystemColors.Green, health.floors.toString(), "climbed")
             }
+        }
+        item {
+            SwitchRow("Record Health", enabled, "Steps, distance, heart rate and sleep") { on ->
+                when {
+                    !on -> setRecording(false)
+                    missing.isNotEmpty() -> permissionLauncher.launch(missing.toTypedArray())
+                    else -> {
+                        setRecording(true)
+                        if (!backgroundGranted()) backgroundLauncher.launch(HealthRecorder.BACKGROUND_PERMISSION!!)
+                    }
+                }
+            }
+        }
+        if (enabled && missing.isNotEmpty()) item {
+            NavigationRow("Allow Health Access", R.drawable.ic_health, SystemColors.Blue) {
+                permissionLauncher.launch(missing.toTypedArray())
+            }
+        }
+        if (enabled && Manifest.permission.BODY_SENSORS !in missing && !inBackground) item {
+            NavigationRow(
+                "Allow All the Time", R.drawable.ic_health, SystemColors.Blue, "For heart rate in the background"
+            ) { backgroundLauncher.launch(HealthRecorder.BACKGROUND_PERMISSION!!) }
+        }
+        item {
+            NavigationRow("Health Measurement", R.drawable.ic_health, SystemColors.Pink) {
+                onOpen("healthMeasurement")
+            }
+        }
+        item {
+            NavigationRow("Stress", R.drawable.ic_yoga, SystemColors.Teal) { onOpen("stress") }
         }
         item {
             NavigationRow(
@@ -135,21 +181,6 @@ fun HealthScreen(onOpen: (String) -> Unit = {}) {
             }
         }
         item {
-            SwitchRow("Record Health", enabled, "Steps, distance, heart rate and sleep") { on ->
-                val missing = HealthRecorder.PERMISSIONS.filterNot { HealthRecorder.isGranted(context, it) }
-                when {
-                    !on -> setRecording(false)
-                    missing.isNotEmpty() -> permissionLauncher.launch(missing.toTypedArray())
-                    else -> setRecording(true)
-                }
-            }
-        }
-        if (enabled && !inBackground) item {
-            NavigationRow(
-                "Allow All the Time", R.drawable.ic_health, SystemColors.Blue, "For heart rate in the background"
-            ) { backgroundLauncher.launch(HealthRecorder.BACKGROUND_PERMISSION!!) }
-        }
-        item {
             Footnote(
                 problem ?: when {
                     !enabled -> "Stays on your watch until the Not Wearable app on your iPhone collects it."
@@ -175,6 +206,54 @@ private fun StepRing(steps: Int, goal: Int) {
                 if (steps >= goal) "Goal reached" else "of %,d".format(goal),
                 style = MaterialTheme.typography.caption3, color = MaterialTheme.colors.onSurfaceVariant
             )
+        }
+    }
+}
+
+
+@Composable
+fun HealthMeasurementScreen(onChooseMode: () -> Unit) {
+    val context = LocalContext.current
+    val settings by HealthMeasurementSettings.state.collectAsState()
+    val status by HeartRateService.status.collectAsState()
+    val recording by HealthRecorder.enabled.collectAsState()
+    fun set(field: String, on: Boolean) = HealthMeasurementSettings.edit(context, field, on)
+
+    WatchList("Health Measurement", SystemColors.Pink) {
+        item { NavigationRow("Heart Rate Schedule", R.drawable.ic_health, SystemColors.Pink, settings.mode.title, onChooseMode) }
+        item { Footnote("More frequent readings use more battery. Continuous uses the most.") }
+        val reason = if (!(recording ?: HealthRecorder.isEnabled(context))) {
+            "Turn on Record Health to use these settings."
+        } else status
+        if (reason != null) item { Footnote(reason) }
+        item { SwitchRow("Steps and Distance", settings.stepsDistance, "Counted throughout the day") { set("stepsDistance", it) } }
+        item { SwitchRow("Floors", settings.floors) { set("floors", it) } }
+        item { SwitchRow("Heart Rate", settings.heartRate) { set("heartRate", it) } }
+        item { SwitchRow("Sleep", settings.sleep) { set("sleep", it) } }
+        item {
+            NavigationRow("Open Samsung Health Settings", R.drawable.ic_health, SystemColors.Blue) {
+                SamsungHealthSettings.open(context)
+            }
+        }
+        item { Footnote("These controls apply to Not Wearable.") }
+    }
+}
+
+@Composable
+fun HeartRateModeScreen(onSelected: () -> Unit) {
+    val context = LocalContext.current
+    val settings by HealthMeasurementSettings.state.collectAsState()
+    WatchList("Heart Rate Schedule", SystemColors.Pink) {
+        for (mode in HeartRateMode.entries) item {
+            val detail = when {
+                mode == settings.mode -> "Selected"
+                mode == HeartRateMode.AUTOMATIC -> "Use the watch's usual readings"
+                else -> null
+            }
+            NavigationRow(mode.title, R.drawable.ic_health, SystemColors.Pink, detail) {
+                HealthMeasurementSettings.edit(context, "mode", mode.code)
+                onSelected()
+            }
         }
     }
 }

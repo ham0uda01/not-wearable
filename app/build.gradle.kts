@@ -4,9 +4,16 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val samsungSensorArchive = file("libs/samsung-health-sensor-api.aar")
+val includeSamsungSensor = providers.gradleProperty("includeSamsungSensor").orNull == "true" &&
+    samsungSensorArchive.isFile
+
 android {
     namespace = "com.notwearable.app"
     compileSdk = 34
+    sourceSets["main"].java.srcDir(
+        if (includeSamsungSensor) "src/withSamsungSensor/java" else "src/withoutSamsungSensor/java"
+    )
 
     defaultConfig {
         applicationId = "com.notwearable.app"
@@ -90,7 +97,9 @@ dependencies {
     implementation(libs.wear.complications)
 
     // Health recording
+    if (includeSamsungSensor) implementation(files(samsungSensorArchive))
     implementation(libs.androidx.health.services)
+    implementation(libs.androidx.work.runtime)
     implementation(libs.androidx.concurrent.futures.ktx)
     implementation(libs.guava)
 

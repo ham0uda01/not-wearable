@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.notwearable.app.ble.BondManager
+import com.notwearable.app.health.HealthRecorder
+import com.notwearable.app.health.HeartRateService
 import com.notwearable.app.medication.MedicationAlarms
 import com.notwearable.app.settings.SettingsManager
 
@@ -28,6 +30,10 @@ class BootReceiver : BroadcastReceiver() {
 
         // Medication reminders are the watch's own, so they come back with or without an iPhone
         MedicationAlarms.refresh(context)
+
+        // Passive health registration also belongs to watches without a paired iPhone.
+        HealthRecorder.scheduleRestore(context)
+        HeartRateService.ensure(context)
 
         if (!SettingsManager(context).isOnboardingComplete) return
         if (BondManager(context).getSavedBondedAddress() == null) {

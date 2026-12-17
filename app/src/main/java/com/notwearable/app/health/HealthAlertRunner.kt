@@ -286,19 +286,23 @@ object HealthAlertRunner {
         }
     }
 
-    /** True while a workout is recorded here or by another app, and when we can't find out. */
-    private suspend fun workoutBusy(context: Context): Boolean {
+    /** Null when Health Services can't tell whether an exercise is running. */
+    internal suspend fun trackedWorkout(context: Context): Boolean? {
         if (WorkoutRecorder.live.value.phase != WorkoutRecorder.Phase.IDLE) return true
         return withTimeoutOrNull(EXERCISE_CHECK_MS) {
-            runCatching {
+            try {
                 HealthServices.getClient(context).exerciseClient.getCurrentExerciseInfoAsync().await()
                     .exerciseTrackedStatus != ExerciseTrackedStatus.NO_EXERCISE_IN_PROGRESS
-            }.getOrElse { true }
-        } ?: true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 
     private suspend fun askToRecord(context: Context, changedAt: Long, sport: Sport?) {
-        val busy = workoutBusy(context)
+        val busy = trackedWorkout(context) != false
         val prefs = HealthAlertSettings.prefs(context)
         synchronized(this) {
             val now = nowS()

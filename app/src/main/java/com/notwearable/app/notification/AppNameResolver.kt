@@ -2,91 +2,74 @@ package com.notwearable.app.notification
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.util.Log
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 
-/**
- * Caches iOS bundle identifier → human-readable display name mappings.
- * Persists to SharedPreferences so we don't re-query known apps.
- *
- * When a notification arrives with an unknown bundle ID, the caller should
- * request app attributes via ANCS Control Point, then call [cacheAppName].
- */
+/** App names learned from ANCS or supplied by the user, shared by the service and settings. */
 class AppNameResolver(context: Context) {
-
     companion object {
-        private const val TAG = "AppNameResolver"
-        private const val PREFS_NAME = "notwearable_app_names"
+        internal const val PREFS_NAME = "notwearable_app_names"
+        private const val ICON_PREFIX = "icon:"
 
-        /** Every iPhone app that ever sent something: bundle ID and name, by name. */
-        fun knownApps(context: Context): List<Pair<String, String>> =
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).all
-                .mapNotNull { (id, name) -> (name as? String)?.let { id to it } }
-                .sortedBy { it.second.lowercase() }
-    }
+        // Keep no second copy of the names that could survive a removal or backup restore.
+        private fun prefs(context: Context) =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        private val pendingRequests = mutableSetOf<String>()
 
-    /** In-memory cache layered on top of SharedPreferences. */
-    private val cache = mutableMapOf<String, String>()
+        internal fun fallbackName(bundleId: String): String =
+            bundleId.substringAfterLast('.').replace(Regex("([a-z])([A-Z])"), "$1 $2")
 
-    /** Bundle IDs we've already requested but haven't received a response for yet. */
-    private val pendingRequests = mutableSetOf<String>()
-
-    init {
-        // Load persisted names into memory
-        prefs.all.forEach { (key, value) ->
-            if (value is String) {
-                cache[key] = value
+        fun knownApps(context: Context): List<Pair<String, String>> = prefs(context).all
+            .mapNotNull { (id, name) ->
+                if (id.startsWith(ICON_PREFIX) || name !is String) null else id to name
             }
+
+        fun artwork(context: Context, bundleId: String): String? =
+            prefs(context).getString(ICON_PREFIX + bundleId, null)
+
+        fun names(context: Context): Flow<List<Pair<String, String>>> = callbackFlow {
+            val prefs = prefs(context)
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+                trySend(knownApps(context))
+            }
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            trySend(knownApps(context))
+            awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
         }
-        Log.d(TAG, "Loaded ${cache.size} cached app names")
+
+        @Synchronized
+        fun saveChosen(context: Context, bundleId: String, name: String, artwork: String?) {
+            pendingRequests.remove(bundleId)
+            val editor = prefs(context).edit().putString(bundleId, name)
+            if (artwork != null) editor.putString(ICON_PREFIX + bundleId, artwork)
+            editor.apply()
+        }
+
+        @Synchronized
+        fun forget(context: Context, bundleId: String) {
+            pendingRequests.remove(bundleId)
+            prefs(context).edit().remove(bundleId).remove(ICON_PREFIX + bundleId).apply()
+        }
+
+        @Synchronized
+        fun clearPending() = pendingRequests.clear()
     }
 
-    /**
-     * Get display name for a bundle identifier.
-     * Returns the cached name, or a cleaned-up version of the bundle ID if unknown.
-     */
-    fun getDisplayName(bundleId: String): String {
-        return cache[bundleId] ?: formatBundleId(bundleId)
+    private val prefs = Companion.prefs(context)
+
+    fun getDisplayName(bundleId: String): String =
+        prefs.getString(bundleId, null) ?: fallbackName(bundleId)
+
+    fun beginRequest(bundleId: String): Boolean = synchronized(Companion) {
+        !prefs.contains(bundleId) && pendingRequests.add(bundleId)
     }
 
-    /**
-     * Check if we have a cached name for this bundle ID.
-     */
-    fun isKnown(bundleId: String): Boolean = bundleId in cache
-
-    /**
-     * Check if we need to request the app name for this bundle ID.
-     * Returns true if the name is unknown and not already pending.
-     */
-    fun needsRequest(bundleId: String): Boolean {
-        return bundleId !in cache && bundleId !in pendingRequests
-    }
-
-    /**
-     * Mark a bundle ID as having a pending request.
-     */
-    fun markPending(bundleId: String) {
-        pendingRequests.add(bundleId)
-    }
-
-    /**
-     * Cache a resolved app name. Persists to disk.
-     */
-    fun cacheAppName(bundleId: String, displayName: String) {
-        cache[bundleId] = displayName
-        pendingRequests.remove(bundleId)
+    /** Ignore an answer that arrived after the app was removed or added by hand. */
+    fun finishRequest(bundleId: String, displayName: String?): Boolean = synchronized(Companion) {
+        if (!pendingRequests.remove(bundleId) || displayName.isNullOrBlank()) return@synchronized false
         prefs.edit().putString(bundleId, displayName).apply()
-        Log.d(TAG, "Cached: $bundleId -> $displayName")
-    }
-
-    /**
-     * Format a bundle ID as a fallback display name.
-     * "com.apple.MobileSMS" -> "MobileSMS"
-     */
-    private fun formatBundleId(bundleId: String): String {
-        return bundleId.substringAfterLast('.')
-            .replace(Regex("([a-z])([A-Z])"), "$1 $2")
+        true
     }
 }

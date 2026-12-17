@@ -20,8 +20,8 @@ import java.util.Date
 
 /**
  * One card in the morning, the first time the watch's screen comes on: the weather, the first
- * event, the night's sleep, the iPhone's charge and today's verse. Made from what the watch
- * already has, so it costs nothing: no sensor, no radio.
+ * event, the night's sleep and the iPhone's charge. Made from what the watch already has,
+ * so it costs nothing: no sensor, no radio.
  */
 object Morning {
     private const val NOTIFICATION_ID = 10
@@ -34,7 +34,11 @@ object Morning {
 
     fun setOn(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean(KEY_ON, on).apply()
-        if (!on) context.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
+        if (!on) clearNotification(context)
+    }
+
+    internal fun clearNotification(context: Context) {
+        context.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
     }
 
     /** The screen came on: once a day, in the morning. */
@@ -86,7 +90,6 @@ object Morning {
         NotWearableService.connectionManager?.phoneBattery?.value?.let { battery ->
             add("iPhone at ${battery.level}%" + if (battery.isCharging) ", charging" else "")
         }
-        PhoneLink.verse.value?.let { add("“${it.english}”\n${it.reference}") }
     }
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

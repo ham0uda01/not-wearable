@@ -27,6 +27,7 @@ struct WellEntry: Codable, Equatable, Identifiable {
     /// The meal's code, a mood's reason, or empty.
     var meal = ""
     var isSavedToHealth = false
+    var needsHealthReplay: Bool?
 
     var date: Date { Date(timeIntervalSince1970: TimeInterval(at)) }
 
@@ -100,7 +101,7 @@ struct WellnessLog: Codable, Equatable {
     /// The watch has an app that logs these.
     var hasWatchData: Bool { waterGoal != nil || foodGoal != nil || !entries.isEmpty }
 
-    var unsaved: [WellEntry] { entries.filter { !$0.isSavedToHealth } }
+    var unsaved: [WellEntry] { entries.filter { !$0.isSavedToHealth || $0.needsHealthReplay == true } }
 
     /// What the watch has now got: confirmed so that it lets go of them.
     struct Answer: Equatable {
@@ -141,6 +142,7 @@ struct WellnessLog: Codable, Equatable {
     mutating func markSaved(_ id: Int) {
         if let index = entries.firstIndex(where: { $0.id == id }) {
             entries[index].isSavedToHealth = true
+            entries[index].needsHealthReplay = nil
         } else {
             Self.append(id, to: &pendingRemovals)
         }
@@ -254,6 +256,16 @@ final class WellnessService: ObservableObject {
         return Message.wellAck(answer)
     }
 
+    func replayHealthHistory() -> Bool {
+        var new = log
+        for index in new.entries.indices where new.entries[index].isSavedToHealth {
+            new.entries[index].needsHealthReplay = true
+        }
+        guard save(new) else { return false }
+        log = new
+        return true
+    }
+
     /// Saves what isn't in Health yet and takes out what was undone. Harmless to repeat.
     func syncHealth(_ health: HealthExporter, watch: String?) async {
         guard !isSyncing else {
@@ -266,7 +278,8 @@ final class WellnessService: ObservableObject {
             runsAgain = false
             let waiting = log.unsaved
             if !waiting.isEmpty {
-                for id in await health.save(waiting, watch: watch) { change { $0.markSaved(id) } }
+                let saved = await health.save(waiting, watch: watch)
+                if !saved.isEmpty { change { log in saved.forEach { log.markSaved($0) } } }
             }
             // After saving, so that an entry undone while it was being saved is taken out as well
             let removals = log.pendingRemovals

@@ -23,12 +23,15 @@ import com.notwearable.app.health.HealthRecorder
 import com.notwearable.app.health.HealthStore
 import com.notwearable.app.health.HealthSummary
 import com.notwearable.app.phone.Agenda
+import com.notwearable.app.phone.BudsRemote
 import com.notwearable.app.phone.Condition
 import com.notwearable.app.phone.PhoneBattery
 import com.notwearable.app.phone.PhoneLink
 import com.notwearable.app.service.NotWearableService
+import com.notwearable.app.ui.BudsActivity
 import com.notwearable.app.ui.FindPhoneActivity
 import com.notwearable.app.ui.GlanceActivity
+import com.notwearable.app.ui.MediaActivity
 import com.notwearable.app.ui.screens.timeOfDay
 
 /** What Not Wearable offers for the watch face: the iPhone's battery, the weather, the next event, health. */
@@ -37,6 +40,11 @@ object Complications {
         context, PhoneBatteryComplication::class.java, WeatherComplication::class.java,
         NextEventComplication::class.java
     )
+
+    fun updateBuds(context: Context) = update(context, BudsComplication::class.java)
+
+    /** The track changed. */
+    fun updateMusic(context: Context) = update(context, NowPlayingComplication::class.java)
 
     /** New steps or heart rates. */
     fun updateHealth(context: Context) =
@@ -78,6 +86,54 @@ class PhoneBatteryComplication : PhoneComplication() {
             ComplicationType.RANGED_VALUE -> RangedValueComplicationData.Builder(battery.level.toFloat(), 0f, 100f, description)
                 .setText(label).setMonochromaticImage(icon).setTapAction(tap).build()
             ComplicationType.SHORT_TEXT -> ShortTextComplicationData.Builder(label, description)
+                .setMonochromaticImage(icon).setTapAction(tap).build()
+            else -> null
+        }
+    }
+}
+
+/** The emptier earbud's battery. A tap opens the noise controls. */
+class BudsComplication : PhoneComplication() {
+    override fun data(type: ComplicationType): ComplicationData? {
+        val buds = BudsRemote.view.value.snapshot ?: return null
+        return buds(type, listOfNotNull(buds.left, buds.right).minOrNull(), buds.name)
+    }
+
+    override fun getPreviewData(type: ComplicationType) = buds(type, 85, "Galaxy Buds")
+
+    private fun buds(type: ComplicationType, level: Int?, name: String): ComplicationData? {
+        val description = text(if (level == null) name else "$name, $level%")
+        val label = text(level?.let { "$it%" } ?: "Buds")
+        val icon = image(R.drawable.ic_buds)
+        val tap = open(Intent(this, BudsActivity::class.java))
+        return when (type) {
+            ComplicationType.RANGED_VALUE -> RangedValueComplicationData.Builder((level ?: 0).toFloat(), 0f, 100f, description)
+                .setText(label).setMonochromaticImage(icon).setTapAction(tap).build()
+            ComplicationType.SHORT_TEXT -> ShortTextComplicationData.Builder(label, description)
+                .setMonochromaticImage(icon).setTapAction(tap).build()
+            else -> null
+        }
+    }
+}
+
+/** The track on the iPhone. A tap opens the player. */
+class NowPlayingComplication : PhoneComplication() {
+    override fun data(type: ComplicationType): ComplicationData? {
+        val media = NotWearableService.mediaManager?.state?.value
+        return track(type, media?.title?.ifEmpty { null }, media?.artist?.ifEmpty { null })
+    }
+
+    override fun getPreviewData(type: ComplicationType) = track(type, "Song", "Artist")
+
+    private fun track(type: ComplicationType, title: String?, artist: String?): ComplicationData? {
+        val label = text(title ?: "Music")
+        val icon = image(R.drawable.ic_music_note)
+        val tap = open(Intent(this, MediaActivity::class.java))
+        return when (type) {
+            ComplicationType.LONG_TEXT -> LongTextComplicationData.Builder(label, label)
+                .apply { if (artist != null) setTitle(text(artist)) }
+                .setMonochromaticImage(icon).setTapAction(tap).build()
+            ComplicationType.SHORT_TEXT -> ShortTextComplicationData.Builder(label, label)
                 .setMonochromaticImage(icon).setTapAction(tap).build()
             else -> null
         }

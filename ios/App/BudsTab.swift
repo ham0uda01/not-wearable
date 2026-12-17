@@ -295,7 +295,7 @@ private struct BudsHero: View {
                 BudsBatteryGauge(title: "Case", level: buds.battery[.caseLevel])
             }
 
-            Label(buds.link.rawValue, systemImage: buds.link == .connected || buds.link == .demo ? "checkmark.circle" : "dot.radiowaves.left.and.right")
+            Label(buds.status, systemImage: buds.canControl ? "checkmark.circle" : "dot.radiowaves.left.and.right")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -334,10 +334,14 @@ private struct BudsHero: View {
     }
 
     private var detail: String? {
-        switch buds.link {
+        if buds.usesWatch { return "Keep your watch near the earbuds, and the earbuds out of their case." }
+        if buds.needsBroadcast { return "Open the earbuds’ case near this iPhone once. Then your watch can recognise them." }
+        return switch buds.link {
         case .bluetoothOff: "Turn on Bluetooth in Settings."
         case .notAllowed: "Allow Not Wearable under Settings → Privacy & Security → Bluetooth."
-        case .batteryOnly: "Battery levels appear as they’re received."
+        case .batteryOnly where buds.needsConnection:
+            "This iPhone can’t reach the controls right now. Connect your Galaxy Watch in Not Wearable, and they go through it."
+        case .batteryOnly: "These earbuds don’t offer their controls to this iPhone. Battery levels appear as they’re received."
         case .disconnected: "Open the case near this iPhone. Pull down to try again."
         case .searching where !buds.hasPair: "Open the case near this iPhone, then choose your earbuds."
         case .connected where buds.model.hasLimitedProfile: "Settings for this model are unavailable."

@@ -161,7 +161,7 @@ private fun AlertSettings(settings: SettingsManager) {
         item {
             val context = androidx.compose.ui.platform.LocalContext.current
             var morning by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(com.notwearable.app.phone.Morning.isOn(context)) }
-            SwitchRow("Morning Summary", morning, "Weather, first event, sleep and a verse, when you wake") {
+            SwitchRow("Morning Summary", morning, "Weather, first event, sleep and iPhone battery") {
                 com.notwearable.app.phone.Morning.setOn(context, it)
                 morning = it
             }
@@ -264,18 +264,22 @@ private fun NotificationSettings(settings: SettingsManager, onApps: () -> Unit) 
     }
 }
 
-/** One row per iPhone app that has sent something; each tap moves it to the next mode. */
+/** One row per chosen or seen iPhone app. Each tap moves it to the next mode. */
 @Composable
 private fun AppSettings() {
     val context = LocalContext.current
     val rules by AppAlerts.rules.collectAsState()
-    val apps = remember(rules.seen) { AppNameResolver.knownApps(context) }
+    val names by remember(context) { AppNameResolver.names(context) }
+        .collectAsState(initial = AppNameResolver.knownApps(context))
+    val apps = AppAlerts.listedApps(rules, names)
     WatchList(Page.APPS.title) {
         item { Footnote("Tap to change: Buzz, Silent (shown without a buzz) or Off") }
         item { ModeRow("New Apps", rules.newApps) { AppAlerts.setNewApps(it) } }
         item { SectionHeader("Apps") }
-        if (apps.isEmpty()) item { Footnote("An app shows up here after its first notification.") }
-        items(apps) { (id, name) -> ModeRow(name, rules.modeOf(id)) { AppAlerts.setMode(id, it) } }
+        if (apps.isEmpty()) item { Footnote("Add apps on iPhone, or wait for their first notification.") }
+        items(apps, key = { it.id }) { app ->
+            ModeRow(app.name, app.mode) { AppAlerts.setMode(app.id, it) }
+        }
     }
 }
 

@@ -1,10 +1,12 @@
+import AVFAudio
 import CoreBluetooth
 import Foundation
 import Combine
 import UIKit
 
 enum BudsError: LocalizedError {
-    case disconnected, unsupported, busy, presetInterrupted
+    case disconnected, unsupported, busy, presetInterrupted, watchAway
+    case watch(BudsRelay.Result)
 
     var errorDescription: String? {
         switch self {
@@ -12,6 +14,8 @@ enum BudsError: LocalizedError {
         case .unsupported: "This setting is unavailable for your Galaxy Buds."
         case .busy: "Bluetooth is busy. Try again in a moment."
         case .presetInterrupted: "Bluetooth could not finish sending the preset."
+        case .watchAway: "Your watch didn’t answer. Open Not Wearable on it and try again."
+        case .watch(let result): result.message
         }
     }
 }
@@ -64,6 +68,8 @@ final class BudsLink: NSObject, ObservableObject {
         var name: String
         var model: BudsModel
         var key: Data?
+        /// The broadcast’s model and colour number. With the key, the watch tells this pair from others.
+        var color: Int?
         var settings: [String: BudsCommand] = [:]
         var needsFindStop = false
     }
@@ -81,6 +87,7 @@ final class BudsLink: NSObject, ObservableObject {
 
     private final class Probe {
         let peripheral: CBPeripheral
+        let started = Date()
         var deadline: Date
         var waitingForChannel = true
         var channel: CBCharacteristic?
@@ -108,6 +115,14 @@ final class BudsLink: NSObject, ObservableObject {
         var presetID: UUID?
     }
 
+    /// Settings on their way to the earbuds through the watch.
+    private struct Relay {
+        let commands: [BudsCommand]
+        let pair: Data
+        var finished: ((Result<Void, BudsError>) -> Void)?
+        var timeout: Task<Void, Never>?
+    }
+
     static let shared: BudsLink = {
         #if DEBUG
         if Demo.isOn { return Demo.buds }
@@ -129,6 +144,10 @@ final class BudsLink: NSObject, ObservableObject {
     @Published private(set) var findStopPending = false
     @Published private(set) var log: [String] = []
     @Published private(set) var watchState: BudsWatchMessage.State?
+    @Published private(set) var watchTarget: BudsWatchTarget?
+    /// The watch app is connected and can pass settings on.
+    @Published private(set) var watchCanSend = false
+    var sendToWatch: ((Data) -> Bool)?
 
     private static let channelService = CBUUID(string: "A7A473E9-19C6-491B-AEA6-7EA92B8F043A")
     private static let writeID = CBUUID(string: "A7A48311-19C6-491B-AEA6-7EA92B8F043A")
@@ -143,12 +162,18 @@ final class BudsLink: NSObject, ObservableObject {
     private static let volumeStateID = CBUUID(string: "2B7D")
     private static let volumeControlID = CBUUID(string: "2B7E")
     private static let services = [channelService, batteryService, infoService, volumeService]
+    /// LE Audio: each earbud announces these, also when it has no name in a list.
+    private static let audioServices = ["184E", "184F", "1846", "1850"].map { CBUUID(string: $0) }
     private static let pairPreference = "buds.selectedPair"
+    private static let watchPreference = "buds.watchPassesSettingsOn"
 
     private var central: CBCentralManager?
     private var pair: Pair?
     private var candidates: [UUID: Candidate] = [:]
     private var systemConnectedIDs: Set<UUID> = []
+    private var heard: Set<UUID> = []
+    private var heardAudio: Set<UUID> = []
+    private var loggedConnected: String?
     private var identityLabels: [UUID: String] = [:]
     private var probes: [UUID: Probe] = [:]
     private var retiring: [UUID: Date] = [:]
@@ -175,6 +200,10 @@ final class BudsLink: NSObject, ObservableObject {
     private var lastRefresh = Date.distantPast
     private var advertisedBattery: (values: [BudsBatteryRole: Int], date: Date)?
     private var writes: [Write] = []
+    private var relays: [String: Relay] = [:]
+    private var lastWatchStop = Date.distantPast
+    private var watchStops = 0
+    private var heartbeatSeconds = 0
     private var findTimer: Task<Void, Never>?
     private var pendingVolume: Int?
     private var volumeWriting = false
@@ -183,8 +212,19 @@ final class BudsLink: NSObject, ObservableObject {
 
     var name: String { pair?.name ?? model.name }
     var hasPair: Bool { pair != nil }
+    /// The battery comes from a broadcast, and nothing is connected that could take commands.
+    var needsConnection: Bool { hasPair && !demo && !isConnected && !usesWatch && (link == .batteryOnly || link == .disconnected) }
     var isConnected: Bool { demo || activeProbe?.peripheral.state == .connected }
-    var canControl: Bool { (link == .connected || link == .demo) && !model.hasLimitedProfile }
+    var canControl: Bool { isDirect || usesWatch }
+    private var isDirect: Bool { (link == .connected || link == .demo) && !model.hasLimitedProfile }
+    /// The iPhone has no link that takes settings, so the watch sends them. iPhone 17 and newer can’t see
+    /// the earbuds’ settings entry at all: developer.apple.com/forums/thread/855997
+    var usesWatch: Bool {
+        !demo && link != .connected && watchCanSend && pair?.key != nil && pair?.color != nil && !model.hasLimitedProfile
+    }
+    /// The watch could help, but the broadcast that names this pair hasn’t been heard yet.
+    var needsBroadcast: Bool { !demo && hasPair && link != .connected && watchCanSend && (pair?.key == nil || pair?.color == nil) }
+    var status: String { usesWatch ? "Controlled through your watch" : link.rawValue }
     var wasSentNoise: BudsNoise? {
         guard case let .noise(mode) = sent["noise"] else { return nil }
         return mode
@@ -244,10 +284,30 @@ final class BudsLink: NSObject, ObservableObject {
     func setWatchListening(_ on: Bool) {
         guard !demo, watchListening != on else { return }
         watchListening = on
+        updateWatchRoute()
         if on && hasPair {
             startCentral()
         } else {
             stopIdleWork()
+        }
+    }
+
+    /// The watch app says whether it can pass settings on. Remembered, so a shortcut needn’t wait for it.
+    func setWatchPassesOn(_ on: Bool) {
+        guard !demo else { return }
+        UserDefaults.standard.set(on, forKey: Self.watchPreference)
+        updateWatchRoute()
+    }
+
+    private func updateWatchRoute() {
+        let on = watchListening && UserDefaults.standard.bool(forKey: Self.watchPreference)
+        guard watchCanSend != on else { return }
+        watchCanSend = on
+        note(on ? "The watch can pass settings on" : "The watch is away")
+        if on {
+            stopFindingThroughWatch()
+        } else {
+            for id in Array(relays.keys) { failRelay(id, .watchAway, keeping: false) }
         }
     }
 
@@ -267,6 +327,8 @@ final class BudsLink: NSObject, ObservableObject {
         writes.removeAll { $0.command != .find(false) && $0.presetID == nil }
         pendingVolume = nil
         stopIdleWork()
+        // Goes on slowly while the watch listens
+        if maintainingConnection { resume() }
     }
 
     private func stopIdleWork(connectionTimedOut: Bool = false) {
@@ -309,7 +371,7 @@ final class BudsLink: NSObject, ObservableObject {
 
     private func readyForIntent(requiresBattery: Bool) -> Bool {
         if requiresBattery { return isConnected && !battery.isEmpty }
-        return demo || (isConnected && link == .connected)
+        return demo || usesWatch || (isConnected && link == .connected)
     }
 
     private func showBatteryActivity() async throws {
@@ -323,7 +385,9 @@ final class BudsLink: NSObject, ObservableObject {
     }
 
     func runNoiseIntent(_ mode: BudsNoise?) async throws {
-        try await withIntentConnection { try shortcut(mode) }
+        try await withIntentConnection {
+            if usesWatch { try await relayAndWait([.noise(try next(mode))], slot: "noise") } else { try shortcut(mode) }
+        }
     }
 
     func setActivityDuration(_ duration: BudsTools.ActivityDuration) {
@@ -399,7 +463,7 @@ final class BudsLink: NSObject, ObservableObject {
         guard hasPair, session == watchSession, let probe = activeProbe, probe.peripheral.state == .connected else {
             throw BudsError.disconnected
         }
-        guard canControl, let target = probe.channel else { throw BudsError.unsupported }
+        guard isDirect, let target = probe.channel else { throw BudsError.unsupported }
         let command: BudsCommand
         switch change {
         case .mode(let code):
@@ -430,13 +494,21 @@ final class BudsLink: NSObject, ObservableObject {
         guard probe.peripheral.canSendWriteWithoutResponse, writes.isEmpty, !findStopPending else {
             throw BudsError.busy
         }
+        try send(.noise(next(mode)))
+    }
+
+    private func next(_ mode: BudsNoise?) throws -> BudsNoise {
         if mode == nil, !Set([BudsNoise.anc, .ambient]).isSubset(of: Set(model.noiseModes)) {
             throw BudsError.unsupported
         }
-        try send(.noise(mode ?? (wasSentNoise == .anc ? .ambient : .anc)))
+        return mode ?? (wasSentNoise == .anc ? .ambient : .anc)
     }
 
     func send(_ command: BudsCommand) throws {
+        if usesWatch {
+            try relay([command], slot: command.key)
+            return
+        }
         let frames = try frames(for: command)
         if demo {
             record(command, notice: "Demo setting")
@@ -476,8 +548,12 @@ final class BudsLink: NSObject, ObservableObject {
     }
 
     func applyPreset(_ preset: BudsPreset) async throws {
-        guard link == .connected || demo else { throw BudsActionError.disconnected }
+        guard link == .connected || demo || usesWatch else { throw BudsActionError.disconnected }
         let commands = try preset.commands(for: model)
+        if usesWatch {
+            try await relayAndWait(commands, slot: "preset")
+            return
+        }
         if demo {
             for command in commands { try send(command) }
             return
@@ -532,11 +608,146 @@ final class BudsLink: NSObject, ObservableObject {
         findStopPending = !demo
         if demo { record(.find(false), notice: "Demo stop"); return }
         flushWrites()
+        lastWatchStop = .distantPast
+        watchStops = 0
+        stopFindingThroughWatch()
+    }
+
+    // MARK: Through the watch
+
+    private func relay(_ commands: [BudsCommand], slot: String,
+                       finished: ((Result<Void, BudsError>) -> Void)? = nil) throws {
+        guard let key = pair?.key, let color = pair?.color else { throw BudsError.disconnected }
+        let frames = commands.map { BudsRelay.frames($0, for: model) }
+        guard frames.allSatisfy({ !$0.isEmpty }) else { throw BudsError.unsupported }
+        let id = UUID().uuidString
+        let request = BudsRelay.request(id: id, pair: key, color: color, slot: slot, frames: Array(frames.joined()))
+        guard sendToWatch?(request) == true else { throw BudsError.watchAway }
+        note("To the watch: \(slot) \(frames.joined().joined(separator: " "))")
+        if commands == [.find(true)] {
+            pair?.needsFindStop = true
+            storePair()
+        }
+        // Shown at once, and taken back if it doesn’t arrive
+        for command in commands where command.key != "find" { sent[command.key] = command }
+        sentNotice = "Sending through your watch…"
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(25))
+            guard !Task.isCancelled else { return }
+            self?.failRelay(id, .watchAway, keeping: true)
+        }
+        relays[id] = Relay(commands: commands, pair: key, finished: finished, timeout: timeout)
+    }
+
+    private func relayAndWait(_ commands: [BudsCommand], slot: String) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                try relay(commands, slot: slot) { continuation.resume(with: $0.mapError { $0 as Error }) }
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    func watchFinished(id: String, code: String) {
+        guard let relay = relays[id] else { return }
+        let result = BudsRelay.Result(rawValue: code) ?? .noLink
+        note("The watch answered: \(code)")
+        guard result == .sent || result == .replaced else {
+            failRelay(id, .watch(result), keeping: false)
+            return
+        }
+        relays.removeValue(forKey: id)
+        relay.timeout?.cancel()
+        if result == .sent, relay.pair == pair?.key {
+            for command in relay.commands {
+                // Stopped meanwhile: the stop is on its way
+                if command == .find(true), !findStartPending { continue }
+                record(command, notice: result.message)
+            }
+        }
+        relay.finished?(.success(()))
+    }
+
+    /// A late answer still counts, so a relay that only took too long is kept.
+    private func failRelay(_ id: String, _ error: BudsError, keeping: Bool) {
+        guard let relay = relays[id] else { return }
+        relay.timeout?.cancel()
+        relays[id] = keeping ? Relay(commands: relay.commands, pair: relay.pair) : nil
+        relay.finished?(.failure(error))
+        guard relay.pair == pair?.key else { return }
+        for command in relay.commands where command.key != "find" {
+            let isWaiting = relays.contains { $0.key != id && $0.value.timeout != nil && $0.value.commands.contains { $0.key == command.key } }
+            if !isWaiting { sent[command.key] = pair?.settings[command.key] }
+        }
+        if relay.commands == [.find(true)], findStartPending {
+            findStartPending = false
+            if case .watch(let result) = error, result.neverArrived {
+                pair?.needsFindStop = false
+                storePair()
+            } else {
+                stopFinding()
+            }
+        }
+        sentNotice = error.localizedDescription
+        publishWatchState()
+    }
+
+    private func stopFindingThroughWatch() {
+        guard usesWatch, pair?.needsFindStop == true, !finding, !findStartPending, -lastWatchStop.timeIntervalSinceNow > 6 else { return }
+        // Back in their case, they have stopped by themselves and can't be reached
+        guard watchStops < 5 else {
+            pair?.needsFindStop = false
+            findStopPending = false
+            storePair()
+            return
+        }
+        watchStops += 1
+        lastWatchStop = .now
+        try? relay([.find(false)], slot: "find")
+    }
+
+    /// The watch changed a setting by itself.
+    func watchSent(control: String, option: Int) {
+        guard hasPair, let command = BudsWatchControl.command(id: control, option: option, for: model), command.key != "find" else { return }
+        record(command, notice: "Changed on your watch")
+    }
+
+    /// The watch asks this iPhone, as it has the link to the earbuds.
+    func sendForWatch(control: String, option: Int) throws {
+        guard isDirect, !demo, let command = BudsWatchControl.command(id: control, option: option, for: model) else {
+            throw BudsError.disconnected
+        }
+        switch command {
+        case .find(true): try startFinding()
+        case .find(false): stopFinding()
+        default: try send(command)
+        }
     }
 
     var diagnostics: String {
-        (["Not Wearable Galaxy Buds Diagnostics", "\(model.name) \(model.rawValue) · \(link.rawValue)"] + log)
-            .joined(separator: "\n")
+        let info = Bundle.main.infoDictionary
+        let version = "\(info?["CFBundleShortVersionString"] ?? "") (\(info?["CFBundleVersion"] ?? ""))"
+        return ([
+            "Not Wearable Galaxy Buds Diagnostics", "\(model.name) \(model.rawValue) · \(link.rawValue)",
+            "App \(version) · iOS \(UIDevice.current.systemVersion)",
+            "Through the watch: \(usesWatch ? "yes" : watchCanSend ? "possible" : "no") · pair known \(pair?.key != nil && pair?.color != nil ? "yes" : "no")", "Sound now: \(Self.audioRoute)",
+            "Bluetooth LE devices heard: \(heard.count) · unnamed LE Audio: \(heardAudio.count)"
+        ] + log).joined(separator: "\n")
+    }
+
+    /// How the sound leaves the iPhone. Classic carries sound but gives apps no way to send settings.
+    private static var audioRoute: String {
+        AVAudioSession.sharedInstance().currentRoute.outputs.map { output in
+            let kind = switch output.portType {
+            case .bluetoothA2DP, .bluetoothHFP: "Bluetooth Classic"
+            case .bluetoothLE: "Bluetooth LE"
+            case .builtInSpeaker, .builtInReceiver: "iPhone"
+            default: "other"
+            }
+            let model = BudsModel.detect(name: output.portName)
+            return model == .unknown ? kind : "\(kind), \(model.name)"
+        }.joined(separator: " + ")
     }
 
     private var activeProbe: Probe? { active.flatMap { probes[$0] } }
@@ -584,15 +795,24 @@ final class BudsLink: NSObject, ObservableObject {
             }
         }
         tryCandidates(at: .now)
+        // iOS then says when the Buds connect, such as when the case opens.
+        central.registerForConnectionEvents(options: [.serviceUUIDs: [Self.channelService, Self.batteryService, Self.volumeService] + Self.audioServices])
         if foreground && !central.isScanning {
             // Name-only and nonconnectable battery broadcasts are missed by a service filter.
             central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         }
         updateLink()
+        // In the background iOS itself waits for the earbuds: looking more often would only cost battery
+        let seconds = foreground || intentWaiters > 0 ? 2 : 20
+        if heartbeatSeconds != seconds {
+            heartbeat?.cancel()
+            heartbeat = nil
+        }
         guard heartbeat == nil else { return }
+        heartbeatSeconds = seconds
         heartbeat = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .seconds(seconds))
                 guard !Task.isCancelled, let self else { return }
                 self.tick()
             }
@@ -602,7 +822,13 @@ final class BudsLink: NSObject, ObservableObject {
     private func collectConnected() {
         guard let central else { return }
         let throughSamsung = central.retrieveConnectedPeripherals(withServices: [Self.channelService])
-        let others = central.retrieveConnectedPeripherals(withServices: [Self.batteryService, Self.volumeService])
+        let others = central.retrieveConnectedPeripherals(withServices: [Self.batteryService, Self.volumeService] + Self.audioServices)
+        let summary = "\(throughSamsung.count) with Samsung channel, \(others.filter { BudsModel.detect(name: $0.name) != .unknown }.count) other Buds"
+        if loggedConnected != summary {
+            loggedConnected = summary
+            note("Connected to this iPhone over Bluetooth LE: \(summary)")
+        }
+        adoptConnected(throughSamsung + others)
         let connectedIDs = Set((throughSamsung + others).map(\.identifier))
         // The saved pair can return to iOS without a background advertisement.
         for id in connectedIDs.subtracting(systemConnectedIDs) where isSelected(id) {
@@ -620,6 +846,19 @@ final class BudsLink: NSObject, ObservableObject {
             let detected = BudsModel.detect(name: p.name)
             guard detected != .unknown || isSelected(p.identifier) else { continue }
             saveNearby(p, name: p.name, model: detected, connected: true)
+        }
+    }
+
+    /// The entry that broadcasts the battery often can't be connected to. Buds of the same model that
+    /// are connected to this iPhone are the owner's, so use them without asking. Ones that only
+    /// advertise may be a stranger's: those stay a choice in Manage Earbuds.
+    private func adoptConnected(_ connected: [CBPeripheral]) {
+        guard let pair, pair.model != .unknown else { return }
+        for p in connected where !isSelected(p.identifier) && BudsModel.detect(name: p.name) == pair.model {
+            if let key = pair.key, let other = candidates[p.identifier]?.ad?.pairKey, key != other { continue }
+            self.pair?.ids.insert(p.identifier)
+            note("\(label(p.identifier)) is connected to this iPhone; using it for the selected pair")
+            storePair()
         }
     }
 
@@ -669,8 +908,13 @@ final class BudsLink: NSObject, ObservableObject {
             note("Matched \(label(id)) to the selected pair’s broadcast")
         }
         guard isSelected(id), let key = ad.pairKey else { return }
+        if key == pair?.key, pair?.color != ad.color {
+            pair?.color = ad.color
+            storePair()
+        }
         if pair?.key == nil {
             pair?.key = key
+            pair?.color = ad.color
             if pair?.model == .unknown {
                 let detected = BudsModel.detect(color: ad.color)
                 pair?.model = detected
@@ -721,6 +965,7 @@ final class BudsLink: NSObject, ObservableObject {
             }
         }
         publishTelemetry()
+        stopFindingThroughWatch()
         tryCandidates(at: now)
         updateLink()
     }
@@ -735,15 +980,14 @@ final class BudsLink: NSObject, ObservableObject {
                 item.returnedAfterSilence = false
             }
             guard item.retry.allows(at: now) else { continue }
-            if let listing = nearby.first(where: { $0.id == id }), !listing.systemConnected,
-               listing.connectable == false, item.peripheral.state != .connected,
-               item.lastConnectable.map({ now.timeIntervalSince($0) > 35 }) ?? true { continue }
             let p = item.peripheral
             guard p.state != .disconnecting else { continue }
-            let probe = Probe(p, deadline: now.addingTimeInterval(20))
+            // An earbud can go minutes between connectable broadcasts, also when its battery broadcast
+            // says it isn't connectable. iOS waits for one, so short attempts would keep missing it.
+            let probe = Probe(p, deadline: now.addingTimeInterval(150))
             probes[id] = probe
             p.delegate = self
-            note("\(label(id)) connection attempt \(item.retry.failures + 1) of 3")
+            note("\(label(id)) connection attempt \(item.retry.failures + 1) of 3, waiting up to 150 seconds")
             // Connect even if another app holds the system link, so this central owns its session.
             central.connect(p, options: nil)
         }
@@ -808,11 +1052,13 @@ final class BudsLink: NSObject, ObservableObject {
         case .poweredOn:
             if let probe = activeProbe {
                 value = probe.channel == nil ? .batteryOnly : .connected
-            } else if !probes.isEmpty {
+            } else if probes.values.contains(where: { $0.peripheral.state == .connected || -$0.started.timeIntervalSinceNow < 10 }) {
                 value = .connecting
             } else if advertisedBattery.map({ Date().timeIntervalSince($0.date) < 40 && !$0.values.isEmpty }) == true ||
                         ((model == .budsFE || model == .buds3FE) && nearby.contains { isSelected($0.id) && Date().timeIntervalSince($0.seen) < 40 }) {
                 value = .batteryOnly
+            } else if !probes.isEmpty {
+                value = .connecting
             } else if hasBeenConnected || pair?.ids.contains(where: { candidates[$0]?.retry.exhausted == true }) == true {
                 value = .disconnected
             } else {
@@ -854,7 +1100,7 @@ final class BudsLink: NSObject, ObservableObject {
         if hasPair {
             let level: Int? = if case let .ambientLevel(value) = sent["ambient"] { value + 1 } else { nil }
             state = .init(
-                session: watchSession, name: name, connected: isConnected, controls: canControl && isConnected,
+                session: watchSession, name: name, connected: isConnected, controls: isDirect && isConnected,
                 left: battery[.left], right: battery[.right], caseLevel: battery[.caseLevel],
                 modes: model.noiseModes, mode: wasSentNoise, level: level, ambientMax: model.ambientMax.map { $0 + 1 }
             )
@@ -862,6 +1108,10 @@ final class BudsLink: NSObject, ObservableObject {
             state = nil
         }
         if state != watchState { watchState = state }
+        let target = pair.flatMap { pair in
+            pair.key.flatMap { key in pair.color.flatMap { BudsRelay.target(pair: key, color: $0, model: model, sent: sent) } }
+        }
+        if target != watchTarget { watchTarget = target }
     }
 
     private var activityState: BudsActivityAttributes.ContentState {
@@ -963,7 +1213,7 @@ final class BudsLink: NSObject, ObservableObject {
             }
         } else {
             sent[command.key] = command
-            pair?.settings = sent
+            pair?.settings[command.key] = command
             if case .noise = command {
                 tools.updateSnapshot(name: name, noise: wasSentNoise)
                 if isConnected { activity.refresh(activityState) }
@@ -1030,11 +1280,27 @@ extension BudsLink: @preconcurrency CBCentralManagerDelegate {
             return Int(bytes[0]) << 8 | Int(bytes[1])
         }
         let detected = BudsModel.detect(color: ad?.color ?? hintedColor, name: name)
-        guard detected != .unknown || services.contains(Self.channelService) || ad != nil || isSelected(p.identifier) else { return }
         let connectable = (data[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue
-        saveNearby(p, name: name, model: detected, connectable: connectable, ad: ad, services: Array(services))
+        heard.insert(p.identifier)
+        // An earbud can announce LE Audio without its name. Only a very near one is offered, as it may be someone else's.
+        let isNamelessAudio = name?.isEmpty != false && connectable == true && !services.isDisjoint(with: Self.audioServices)
+        if isNamelessAudio, heardAudio.insert(p.identifier).inserted {
+            note("\(label(p.identifier)) unnamed LE Audio device; signal \(rssi.intValue)")
+        }
+        let isNearAudio = isNamelessAudio && (-60..<0).contains(rssi.intValue)
+        guard detected != .unknown || services.contains(Self.channelService) || ad != nil || isNearAudio ||
+                isSelected(p.identifier) else { return }
+        saveNearby(p, name: isNearAudio && detected == .unknown ? "Unnamed LE Audio device" : name, model: detected, connectable: connectable, ad: ad, services: Array(services))
         tryCandidates(at: .now)
         updateLink()
+    }
+
+    func centralManager(_ central: CBCentralManager, connectionEventDidOccur event: CBConnectionEvent, for p: CBPeripheral) {
+        guard event == .peerConnected, maintainingConnection, probes[p.identifier] == nil,
+              isSelected(p.identifier) || BudsModel.detect(name: p.name) != .unknown else { return }
+        note("\(label(p.identifier)) connected to this iPhone")
+        collectConnected()
+        tryCandidates(at: .now)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {

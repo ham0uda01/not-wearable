@@ -24,6 +24,7 @@ import androidx.health.services.client.data.ExerciseUpdate
 import androidx.health.services.client.data.LocationAvailability
 import androidx.health.services.client.data.WarmUpConfig
 import com.notwearable.app.health.HealthRecorder
+import com.notwearable.app.health.HeartRateService
 import com.notwearable.app.phone.PhoneLink
 import com.notwearable.app.workout.Track.Reading
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +120,7 @@ object WorkoutRecorder {
         if (_live.value.phase.let { it != Phase.IDLE && it != Phase.PREPARING }) return@withLock
         val gps = usesGps(app, sport)
         _live.value = Live(Phase.PREPARING, sport, gps = if (gps) Gps.SEARCHING else Gps.OFF)
+        HeartRateService.releaseSensor()
         runCatching {
             val client = client(app)
             client.setUpdateCallback(callback)
@@ -138,6 +140,8 @@ object WorkoutRecorder {
         app = context.applicationContext
         val before = _live.value
         if (before.isRunning) return@withLock true
+        _live.value = before.copy(phase = Phase.PREPARING)
+        HeartRateService.releaseSensor()
         synchronized(lock) {
             track = Track()
             // A place found while warming up is where the route starts; an older one isn't

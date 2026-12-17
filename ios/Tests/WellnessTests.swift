@@ -76,6 +76,17 @@ final class WellnessTests: XCTestCase {
         XCTAssertTrue(log.pendingRemovals.isEmpty)
     }
 
+    func testUndoDuringReplayStillRemovesPreviouslySavedEntry() throws {
+        let now = Date(timeIntervalSince1970: 2000)
+        var log = WellnessLog()
+        _ = log.receive(try read(message), now: now)
+        log.markSaved(11)
+        log.entries[0].needsHealthReplay = true
+        XCTAssertTrue(log.unsaved.contains { $0.id == 11 })
+        _ = log.receive(try read(#"{"t":"well","add":[],"del":[11]}"#), now: now)
+        XCTAssertEqual(log.pendingRemovals, [11])
+    }
+
     func testUndoAfterSavingToHealthMarksItForRemoval() throws {
         let now = Date(timeIntervalSince1970: 2000)
         var log = WellnessLog()

@@ -115,7 +115,9 @@ extension HealthArchive {
         return result
     }
 
-    func latest(_ metric: Metric) -> HealthRecord? { byType[metric.type]?.last }
+    func latest(_ metric: Metric) -> HealthRecord? {
+        byType[metric.type]?.max { $0.end < $1.end }
+    }
 
     /// The number on the card: the latest heart rate, or today's total. Nil without data.
     func today(_ metric: Metric, now: Date = .now, calendar: Calendar = .current) -> Double? {

@@ -16,7 +16,10 @@ enum class HealthType(val code: Int) {
     /** Asleep for the whole interval; the value is unused. */
     SLEEP(5),
     /** All kilocalories burned during the interval, including those burned at rest. */
-    CALORIES(6);
+    CALORIES(6),
+    STRESS(7),
+    HRV_SDNN(8),
+    HRV_RMSSD(9);
 
     companion object {
         fun of(code: Int): HealthType? = entries.find { it.code == code }
@@ -62,30 +65,41 @@ object HealthProtocol {
     private const val FLAG_ON_WRIST = 4
     private const val FLAG_BATTERY_SAVER = 8
     private const val FLAG_RECORDING = 16
+    private const val FLAG_HEALTH_SYNC = 32
 
     // iPhone -> watch
     const val COMMAND_READ_AFTER = 1
     const val COMMAND_ACK = 2
+    const val COMMAND_READ_PAGE = 3
+    const val COMMAND_ACK_STORE = 4
+    const val PAGE_SIZE = 240
 
     // watch -> iPhone
     const val FRAME_RECORDS = 1
     const val FRAME_END = 2
+    private const val FRAME_PAGE_RECORDS = 3
+    private const val FRAME_PAGE_END = 4
 
     sealed interface Command {
         /** Send everything stored after this id. */
         data class ReadAfter(val id: Long) : Command
         /** Everything up to this id is safely on the iPhone. */
         data class Ack(val id: Long) : Command
+        data class ReadPage(val id: Long, val storeId: Long, val token: Int) : Command
+        data class AckStore(val id: Long, val storeId: Long) : Command
     }
 
     fun parseCommand(bytes: ByteArray): Command? {
-        if (bytes.size != 5) return null
+        if (bytes.size < 5) return null
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val code = buffer.get().toInt()
         val id = buffer.int.toLong() and 0xFFFFFFFFL
-        return when (code) {
-            COMMAND_READ_AFTER -> Command.ReadAfter(id)
-            COMMAND_ACK -> Command.Ack(id)
+        return when {
+            code == COMMAND_READ_AFTER && bytes.size == 5 -> Command.ReadAfter(id)
+            code == COMMAND_ACK && bytes.size == 5 -> Command.Ack(id)
+            code == COMMAND_READ_PAGE && bytes.size == 15 ->
+                Command.ReadPage(id, buffer.long, buffer.short.toInt() and 0xFFFF)
+            code == COMMAND_ACK_STORE && bytes.size == 13 -> Command.AckStore(id, buffer.long)
             else -> null
         }
     }
@@ -95,7 +109,7 @@ object HealthProtocol {
      * 19 bytes: fits one notification even on a connection with the smallest packet size.
      */
     fun status(storeId: Long, newestId: Long, ackedId: Long, watch: WatchState): ByteArray {
-        var flags = 0
+        var flags = FLAG_HEALTH_SYNC
         if (watch.charging) flags = flags or FLAG_CHARGING
         if (watch.onWrist != null) flags = flags or FLAG_WRIST_KNOWN
         if (watch.onWrist == true) flags = flags or FLAG_ON_WRIST
@@ -111,14 +125,17 @@ object HealthProtocol {
             .array()
     }
 
-    fun recordsPerFrame(payloadSize: Int): Int =
-        ((payloadSize - FRAME_HEADER_SIZE) / RECORD_SIZE).coerceIn(1, 255)
+    private fun frameHeaderSize(paged: Boolean) = FRAME_HEADER_SIZE + if (paged) 2 else 0
 
-    fun recordsFrame(records: List<HealthRecord>): ByteArray {
-        val buffer = ByteBuffer.allocate(FRAME_HEADER_SIZE + records.size * RECORD_SIZE)
+    fun recordsPerFrame(payloadSize: Int, paged: Boolean = false): Int =
+        ((payloadSize - frameHeaderSize(paged)) / RECORD_SIZE).coerceIn(1, 255)
+
+    fun recordsFrame(records: List<HealthRecord>, token: Int? = null): ByteArray {
+        val buffer = ByteBuffer.allocate(frameHeaderSize(token != null) + records.size * RECORD_SIZE)
             .order(ByteOrder.LITTLE_ENDIAN)
-            .put(FRAME_RECORDS.toByte())
-            .put(records.size.toByte())
+            .put((if (token == null) FRAME_RECORDS else FRAME_PAGE_RECORDS).toByte())
+        if (token != null) buffer.putShort(token.toShort())
+        buffer.put(records.size.toByte())
         for (record in records) {
             buffer.putInt(record.id.toInt())
                 .put(record.type.code.toByte())
@@ -130,11 +147,14 @@ object HealthProtocol {
     }
 
     /** Everything asked for was sent; [lastId] is the last id that was. */
-    fun endFrame(lastId: Long): ByteArray =
-        ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
-            .put(FRAME_END.toByte())
-            .putInt(lastId.toInt())
-            .array()
+    fun endFrame(lastId: Long, token: Int? = null, count: Int = 0): ByteArray {
+        val buffer = ByteBuffer.allocate(if (token == null) 5 else 9).order(ByteOrder.LITTLE_ENDIAN)
+            .put((if (token == null) FRAME_END else FRAME_PAGE_END).toByte())
+        if (token != null) buffer.putShort(token.toShort())
+        buffer.putInt(lastId.toInt())
+        if (token != null) buffer.putShort(count.toShort())
+        return buffer.array()
+    }
 
     /** Standard Bluetooth Heart Rate Measurement: 8-bit value, skin contact detected. */
     fun heartRateMeasurement(bpm: Double): ByteArray =

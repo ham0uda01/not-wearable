@@ -56,6 +56,9 @@ enum DataExport {
             case .heartRate: ("Heart Rate", "BPM")
             case .sleep: ("Sleep", "s")
             case .calories: ("Total Energy", "kcal")
+            case .stress: ("Stress estimate", "score")
+            case .hrvSDNN: ("HRV SDNN", "ms")
+            case .hrvRMSSD: ("HRV RMSSD", "ms")
             }
             let value = record.type == .sleep ? "\(record.duration)" : number(Double(record.value))
             return "\(kind.name),\(time.string(from: record.startDate)),\(time.string(from: record.endDate)),\(value),\(kind.unit)"

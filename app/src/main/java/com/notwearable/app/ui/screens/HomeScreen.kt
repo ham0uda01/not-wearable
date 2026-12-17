@@ -38,6 +38,7 @@ import com.notwearable.app.R
 import com.notwearable.app.ams.AmsMediaManager
 import com.notwearable.app.ble.BondManager
 import com.notwearable.app.ble.ConnectionStateMachine.State
+import com.notwearable.app.health.HealthRecorder
 import com.notwearable.app.health.HealthStore
 import com.notwearable.app.health.HealthSummary
 import com.notwearable.app.phone.Agenda
@@ -103,6 +104,7 @@ fun HomeScreen(
         value = withContext(Dispatchers.IO) { HealthSummary.read(store) }
     }
     val goal by PhoneLink.stepGoal.collectAsState()
+    val recording by HealthRecorder.enabled.collectAsState()
     // Off until they're turned on in the iPhone app
     val medicationOn by MedicationStore.on.collectAsState()
     val cycleOn by CycleStore.on.collectAsState()
@@ -157,12 +159,10 @@ fun HomeScreen(
             }
         }
 
-        // Today's verse first: something to read at a glance, once a day
-        if (!usingAndroid) item {
-            val verse by PhoneLink.verse.collectAsState()
-            verse?.let { VerseCard(it) { onNavigateTo("verse") } }
+        item {
+            if (recording ?: HealthRecorder.isEnabled(context)) ActivityCard(health, goal, onNavigateToHealth)
+            else NavigationRow("Health", R.drawable.ic_health, SystemColors.Pink, "Recording is off", onNavigateToHealth)
         }
-        item { ActivityCard(health, goal, onNavigateToHealth) }
         item {
             Platter(
                 brush = Brush.linearGradient(listOf(Color(0xFF1F5C2E), Color(0xFF12351B))),
@@ -257,7 +257,7 @@ fun HomeScreen(
         }
         buds.snapshot?.let { pair ->
             item {
-                NavigationRow("Buds", R.drawable.ic_volume_up, SystemColors.Blue, detail = pair.name) {
+                NavigationRow("Buds", R.drawable.ic_buds, SystemColors.Blue, detail = pair.name) {
                     onNavigateTo("buds")
                 }
             }
@@ -335,8 +335,13 @@ private fun ActivityCard(health: HealthSummary, goal: Int, onClick: () -> Unit) 
             Icon(painterResource(R.drawable.ic_steps), null, Modifier.size(16.dp), tint = SystemColors.Pink)
         }
         Column(Modifier.padding(start = 12.dp)) {
-            Text("%,d".format(health.steps), style = NumberStyle.copy(fontSize = 21.sp), color = SystemColors.Pink)
-            Detail("of %,d steps".format(goal))
+            if (health.steps > 0) {
+                Text("%,d".format(health.steps), style = NumberStyle.copy(fontSize = 21.sp), color = SystemColors.Pink)
+                Detail("of %,d steps".format(goal))
+            } else {
+                Text("Health", style = MaterialTheme.typography.title3)
+                Detail("No steps recorded today")
+            }
             if (health.bpm != null) Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(painterResource(R.drawable.ic_health), null, Modifier.size(12.dp), tint = SystemColors.Red)
                 Text(
@@ -412,24 +417,6 @@ private fun MediaCard(media: AmsMediaManager.MediaState, onClick: () -> Unit) = 
                 style = MaterialTheme.typography.title3, maxLines = 1, overflow = TextOverflow.Ellipsis
             )
             Detail(media.artist.ifEmpty { if (media.hasPlayer) media.playerName else "Not playing" })
-        }
-    }
-}
-
-/** Today's verse from the Quran, as the iPhone sends it each day. */
-@Composable
-private fun VerseCard(verse: com.notwearable.app.phone.Verse, onClick: () -> Unit) {
-    Platter(
-        brush = Brush.linearGradient(listOf(Color(0xFF1C3B36), Color(0xFF0F2420))),
-        onClick = onClick
-    ) {
-        Column {
-            Text("Today's Verse", style = MaterialTheme.typography.caption1, color = SystemColors.Teal)
-            Text(
-                verse.english, style = MaterialTheme.typography.body2, maxLines = 3,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp)
-            )
-            Detail(verse.reference)
         }
     }
 }

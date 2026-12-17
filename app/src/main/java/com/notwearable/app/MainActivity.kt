@@ -1,9 +1,13 @@
 package com.notwearable.app
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -12,9 +16,11 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.wear.compose.navigation.SwipeDismissableNavHost
 import androidx.wear.compose.navigation.composable
@@ -23,11 +29,16 @@ import com.notwearable.app.ble.BondManager
 import com.notwearable.app.call.WatchCalls
 import com.notwearable.app.ble.ConnectionStateMachine
 import com.notwearable.app.phone.PhoneLink
+import com.notwearable.app.health.HeartRateService
 import com.notwearable.app.service.PhoneSwitch
 import com.notwearable.app.service.NotWearableService
 import com.notwearable.app.settings.SettingsManager
 import com.notwearable.app.ui.screens.BudsScreen
 import com.notwearable.app.ui.screens.HealthScreen
+import com.notwearable.app.ui.screens.HealthMeasurementScreen
+import com.notwearable.app.ui.screens.HeartRateModeScreen
+import com.notwearable.app.ui.screens.BREATHE_ROUTE
+import com.notwearable.app.ui.screens.StressScreen
 import com.notwearable.app.ui.screens.HomeScreen
 import com.notwearable.app.ui.screens.NowPlayingScreen
 import com.notwearable.app.ui.screens.OnboardingScreen
@@ -44,6 +55,7 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private lateinit var localSettings: SettingsManager
+    private var openHealth by mutableStateOf(false)
     private var permissionsGranted by mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
@@ -60,6 +72,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         localSettings = SettingsManager(this)
+        handleHealthIntent(intent)
 
         checkPermissions()
 
@@ -68,6 +81,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             NotWearableTheme {
                 val navController = rememberSwipeDismissableNavController()
+                LaunchedEffect(openHealth) {
+                    if (openHealth) {
+                        navController.navigate("health") { launchSingleTop = true }
+                        openHealth = false
+                    }
+                }
 
                 SwipeDismissableNavHost(
                     navController = navController,
@@ -152,6 +171,15 @@ class MainActivity : ComponentActivity() {
                     composable("health") {
                         HealthScreen(onOpen = { navController.navigate(it) })
                     }
+                    composable("healthMeasurement") {
+                        HealthMeasurementScreen { navController.navigate("heartRateMode") }
+                    }
+                    composable("heartRateMode") {
+                        HeartRateModeScreen { navController.popBackStack() }
+                    }
+                    composable("stress") {
+                        StressScreen { navController.navigate(BREATHE_ROUTE) }
+                    }
                     wellnessScreens(navController)
                     goalScreens()
                     composable("share") {
@@ -169,9 +197,6 @@ class MainActivity : ComponentActivity() {
                     composable("shortcuts") {
                         com.notwearable.app.ui.screens.ShortcutsScreen()
                     }
-                    composable("verse") {
-                        com.notwearable.app.ui.screens.VerseScreen()
-                    }
                     composable("medication") {
                         com.notwearable.app.ui.screens.MedicationScreen()
                     }
@@ -187,8 +212,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleHealthIntent(intent)
+    }
+
+    private fun handleHealthIntent(intent: Intent) {
+        if (intent.action != OPEN_HEALTH) return
+        intent.action = null
+        openHealth = true
+        getSystemService(NotificationManager::class.java).cancel(HEALTH_SETUP_ID)
+    }
+
     override fun onResume() {
         super.onResume()
+        HeartRateService.ensure(this)
         PhoneLink.askBattery()
         if (NotWearableService.isRunning) {
             val sm = NotWearableService.stateMachine
@@ -298,6 +337,44 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val OPEN_HEALTH = "com.notwearable.app.OPEN_HEALTH"
+        private const val HEALTH_SETUP_CHANNEL = "health_setup"
+        private const val HEALTH_SETUP_ID = 56
+
+        internal fun openHealthFromPhone(context: Context): String {
+            val open = Intent(context, MainActivity::class.java).setAction(OPEN_HEALTH).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(HEALTH_SETUP_CHANNEL, "Health setup", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+            // A visible app can open Health. Android may block a background launch, so offer a tap as well.
+            val notified = manager.areNotificationsEnabled() &&
+                manager.getNotificationChannel(HEALTH_SETUP_CHANNEL).importance != NotificationManager.IMPORTANCE_NONE
+            if (notified) {
+                val tap = PendingIntent.getActivity(
+                    context, HEALTH_SETUP_ID, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                manager.notify(
+                    HEALTH_SETUP_ID,
+                    NotificationCompat.Builder(context, HEALTH_SETUP_CHANNEL)
+                        .setSmallIcon(R.drawable.ic_notwearable)
+                        .setContentTitle("Finish Health Setup")
+                        .setContentText("Tap to open Health.")
+                        .setContentIntent(tap)
+                        .setAutoCancel(true)
+                        .build()
+                )
+            }
+            runCatching { context.startActivity(open) }
+            return if (notified) {
+                "Finish in Health on the watch. If needed, tap the Health Setup notification."
+            } else {
+                "Open Not Wearable > Health on the watch to finish."
+            }
+        }
+
         private const val TAG = "MainActivity"
     }
 }

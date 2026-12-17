@@ -207,15 +207,21 @@ class AncsNotificationPipeline(
             return
         }
 
-        val appId = attrs.appIdentifier
-        val appDisplayName = if (appId != null) {
-            if (appNameResolver.needsRequest(appId)) {
-                appNameResolver.markPending(appId)
-                val cmd = AncsActionHandler.buildGetAppAttributes(appId)
-                connectionManager.writeControlPoint(cmd)
-            }
-            appNameResolver.getDisplayName(appId)
-        } else null
+        val bundleId = attrs.appIdentifier
+        val appId: String?
+        val appDisplayName: String?
+        val mode: AppMode
+        val askName: Boolean
+        synchronized(AppAlerts) {
+            appId = bundleId?.let { AppAlerts.rules.value.existingId(it) ?: it }
+            mode = appId?.let(AppAlerts::meet) ?: AppMode.BUZZ
+            appDisplayName = appId?.let(appNameResolver::getDisplayName)
+            askName = appId?.let(appNameResolver::beginRequest) == true
+        }
+        if (askName && bundleId != null) {
+            val cmd = AncsActionHandler.buildGetAppAttributes(bundleId)
+            connectionManager.writeControlPoint(cmd)
+        }
 
         if (callHandler.isCallCategory(event.categoryId)) {
             when (event.categoryId) {
@@ -229,7 +235,6 @@ class AncsNotificationPipeline(
             return
         }
 
-        val mode = appId?.let(AppAlerts::meet) ?: AppMode.BUZZ
         if (mode == AppMode.OFF) {
             pendingEvents.remove(attrs.notificationUid)
             return
@@ -265,12 +270,11 @@ class AncsNotificationPipeline(
         withTimeoutOrNull(ICON_WAIT_MS) { appIconResolver.getIcon(appId) }
 
     private fun onAppAttributesReceived(attrs: AncsAttributeParser.AppAttributes) {
-        val displayName = attrs.displayName
-        if (displayName != null) {
-            appNameResolver.cacheAppName(attrs.appIdentifier, displayName)
-            Log.d(TAG, "Resolved app: ${attrs.appIdentifier} -> $displayName")
-            PhoneLink.sendAlertRules()
+        val changed = synchronized(AppAlerts) {
+            val app = AppAlerts.rules.value.existingId(attrs.appIdentifier) ?: attrs.appIdentifier
+            appNameResolver.finishRequest(app, attrs.displayName)
         }
+        if (changed) PhoneLink.sendAlertRules()
     }
 
     private fun performAction(notificationUid: UInt, actionId: Byte) {
@@ -288,6 +292,7 @@ class AncsNotificationPipeline(
         NotificationSpeech.onDisconnected()
         pendingEvents.clear()
         awaitingAttributes.clear()
+        AppNameResolver.clearPending()
         callHandler.cancelIncomingCall()
         callHandler.cancelActiveCall()
     }

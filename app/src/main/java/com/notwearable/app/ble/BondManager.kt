@@ -57,8 +57,9 @@ class BondManager(private val context: Context) {
                     _bondState.value = BondState.BONDING
                 }
                 BluetoothDevice.BOND_BONDED -> {
+                    // Earbuds and computers pair with the watch too. The phone is remembered once
+                    // a session with it works (see rememberConnectedPhone).
                     _bondState.value = BondState.BONDED
-                    saveBondedDevice(device.address)
                     Log.i(TAG, "Successfully bonded with ${device.address}")
                 }
                 BluetoothDevice.BOND_NONE -> {
@@ -68,7 +69,7 @@ class BondManager(private val context: Context) {
                     } else if (prevState == BluetoothDevice.BOND_BONDED && isBluetoothEnabled()) {
                         // Only a real unpair: turning Bluetooth off must not make us forget the phone
                         Log.w(TAG, "Bond lost for ${device.address}")
-                        clearBondedDevice()
+                        if (device.address == getSavedBondedAddress()) clearBondedDevice()
                     }
                 }
             }
@@ -79,11 +80,26 @@ class BondManager(private val context: Context) {
         val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         context.registerReceiver(bondReceiver, filter)
 
+        repairSavedPhone()
+
         // Check if we already have a bonded device
         val savedAddress = getSavedBondedAddress()
         if (savedAddress != null && isBonded(savedAddress)) {
             _bondState.value = BondState.BONDED
         }
+    }
+
+    /** Earlier versions could save a Mac or earbuds as the phone, and then never reach the iPhone. */
+    @SuppressLint("MissingPermission")
+    private fun repairSavedPhone() {
+        val saved = getSavedBondedAddress() ?: return
+        val paired = runCatching { bluetoothManager.adapter?.takeIf { it.isEnabled }?.bondedDevices }.getOrNull() ?: return
+        val phone = PairedPhone.repair(
+            saved, paired.map { PairedDevice(it.address, it.name, it.bluetoothClass?.majorDeviceClass) }
+        )
+        if (phone == saved) return
+        Log.w(TAG, "The saved device isn't a phone: ${if (phone == null) "pairing is needed" else "using the paired iPhone"}")
+        if (phone == null) clearBondedDevice() else saveBondedDevice(phone)
     }
 
     fun unregister() {

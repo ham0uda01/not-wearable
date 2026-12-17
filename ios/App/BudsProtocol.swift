@@ -229,7 +229,7 @@ enum BudsModel: String, CaseIterable, Codable {
 
     var verification: String {
         switch self {
-        case .buds4Pro: "Off, ANC and Ambient Sound verified from a Mac. iPhone control, Adaptive and the other settings are untested. Adjust sound to fit comes from another project’s reading of Samsung’s app and is untested."
+        case .buds4Pro: "Noise cancelling verified from a Galaxy Watch and Ambient Sound from a Mac, while an iPhone plays. Adaptive and the other settings are untested. Adjust sound to fit comes from another project’s reading of Samsung’s app and is untested."
         case .buds4: "Control from an iPhone is untested. Adjust sound to fit comes from another project’s reading of Samsung’s app and is untested."
         case .buds3Pro: "Control from an iPhone reported by Pinna."
         case .buds2Pro: "Mixed reports of control over Bluetooth LE."
@@ -357,8 +357,14 @@ struct BudsAdvertisement {
         color = Int(bytes[14]) << 8 | Int(bytes[15])
         if bytes.count == 39, bytes[36] == 0, bytes[27..<33].contains(where: { $0 != 0 && $0 != 0xFF }) {
             pairKey = Data(bytes[27..<33])
-            // Use the documented case position. Earbud sides come from GATT descriptors.
-            battery = bytes[33] <= 100 ? [.caseLevel: Int(bytes[33])] : [:]
+            var levels: [BudsBatteryRole: Int] = bytes[33] <= 100 ? [.caseLevel: Int(bytes[33])] : [:]
+            // On Buds4 Pro the two earbuds follow. Which is left isn’t known, so both show the lower one.
+            // A connection names the sides and then replaces these.
+            if bytes[8] == 0x06, let lower = bytes[34...35].filter({ (1...100).contains($0) }).min() {
+                levels[.left] = Int(lower)
+                levels[.right] = Int(lower)
+            }
+            battery = levels
         } else {
             pairKey = nil
             battery = [:]

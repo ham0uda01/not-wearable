@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import com.notwearable.app.health.BedtimeAlarm
 import com.notwearable.app.health.HealthAlertRunner
+import com.notwearable.app.health.StressCapture
 import com.notwearable.app.notification.AppAlerts
 import com.notwearable.app.notification.NotificationChannels
 import com.notwearable.app.phone.PhoneLink
@@ -29,6 +30,7 @@ class NotWearableApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppAlerts.init(this)
+        StressCapture.init(this)
         PhoneLink.init(this)
         // In case the bedtime alarm was lost when the app was ended
         BedtimeAlarm.ensure(this)

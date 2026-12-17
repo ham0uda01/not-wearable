@@ -34,6 +34,19 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(SyncProtocol.parseFrame(bytes("0102" + newer + second)), .records([records[1]]))
     }
 
+    func testStressAndMeasuredVariabilityRecords() {
+        let payload = bytes("0103" + "0a0000000700b838693c0000004842" +
+                            "0b0000000800b838693c000000a041" + "0c0000000900b838693c0000002042")
+        guard case .records(let values)? = SyncProtocol.parseFrame(payload) else { return XCTFail("Expected records") }
+        XCTAssertEqual(values.map(\.type), [.stress, .hrvSDNN, .hrvRMSSD])
+        XCTAssertEqual(values.map(\.value), [50, 20, 40])
+        XCTAssertEqual(values.map(\.duration), [60, 60, 60])
+        XCTAssertEqual(values.map(\.id), [10, 11, 12])
+        let unknown = "0a0000006300b838693c0000004842"
+        XCTAssertEqual(SyncProtocol.parseFrame(bytes("0102" + unknown + second)), .records([records[1]]))
+        XCTAssertEqual(SyncProtocol.parseFrame(bytes("0202010000")), .end(258))
+    }
+
     func testStatus() {
         XCTAssertEqual(
             SyncProtocol.parseStatus(bytes("01" + "0807060504030201" + "02010000" + "07000000" + "55" + "17")),
@@ -44,6 +57,10 @@ final class SyncProtocolTests: XCTestCase {
         )
         let unknown = SyncProtocol.parseStatus(bytes("01" + "0100000000000000" + "0000000000000000" + "ff00"))
         XCTAssertNotNil(unknown)
+        XCTAssertEqual(unknown?.supportsHealthSync, false)
+        let newer = SyncProtocol.parseStatus(bytes("01" + "0100000000000000" + "0000000000000000" + "ff30"))
+        XCTAssertEqual(newer?.supportsHealthSync, true)
+        XCTAssertEqual(newer?.isRecording, true)
         XCTAssertNil(unknown?.battery)
         XCTAssertNil(unknown?.isOnWrist)
         XCTAssertNil(SyncProtocol.parseStatus(bytes("02" + String(repeating: "00", count: 18))))
@@ -53,6 +70,99 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(SyncProtocol.parseFrame(bytes("0202010000")), .end(258))
         XCTAssertEqual(SyncProtocol.readAfter(258), bytes("0102010000"))
         XCTAssertEqual(SyncProtocol.acknowledge(.max), bytes("02ffffffff"))
+    }
+
+    func testPageWireFormat() {
+        let store: UInt64 = 0x0102030405060708
+        XCTAssertEqual(SyncProtocol.readPage(after: 258, storeId: store, token: 0x1234),
+                       bytes("030201000008070605040302013412"))
+        XCTAssertEqual(SyncProtocol.acknowledge(258, storeId: store), bytes("04020100000807060504030201"))
+        let frame = bytes("03341201" + first)
+        XCTAssertEqual(SyncProtocol.parseFrame(frame), .pageRecords(token: 0x1234, count: 1, records: [records[0]]))
+        XCTAssertEqual(SyncProtocol.parseFrame(bytes("043412020100000100")), .pageEnd(token: 0x1234, id: 258, count: 1))
+        XCTAssertNil(SyncProtocol.parseFrame(frame.dropLast()))
+        XCTAssertNil(SyncProtocol.parseFrame(bytes("04341202010000")))
+    }
+
+    func testOldWatchKeepsUsingLegacyRecordsAndCommands() throws {
+        let old = try XCTUnwrap(SyncProtocol.parseStatus(bytes("0101000000000000000201000000000000ff10")))
+        XCTAssertFalse(old.supportsHealthSync)
+        XCTAssertTrue(old.isRecording)
+        var transfer = HealthTransfer(storeId: old.storeId, after: 0, token: nil)
+        XCTAssertEqual(transfer.request, SyncProtocol.readAfter(0))
+        XCTAssertEqual(transfer.receive(.records(records), storeId: old.storeId), .receiving)
+        XCTAssertEqual(transfer.receive(.end(258), storeId: old.storeId), .finished(258, records))
+    }
+
+    func testStalledTransferRestartsFromLastSavedPage() {
+        var first = HealthTransfer(storeId: 42, after: 7, token: 1)
+        XCTAssertEqual(first.receive(.pageRecords(token: 1, count: 1, records: [records[1]]), storeId: 42), .receiving)
+        // A timeout discards the unfinished request. The archive still has only records up to 7.
+        var retry = HealthTransfer(storeId: 42, after: 7, token: 2)
+        XCTAssertEqual(retry.request, SyncProtocol.readPage(after: 7, storeId: 42, token: 2))
+        XCTAssertEqual(retry.receive(.pageEnd(token: 1, id: 258, count: 1), storeId: 42), .ignored)
+        XCTAssertEqual(retry.receive(.pageEnd(token: 2, id: 258, count: 1), storeId: 42), .incomplete)
+        XCTAssertEqual(retry.receive(.pageRecords(token: 2, count: 1, records: [records[1]]), storeId: 42), .receiving)
+        XCTAssertEqual(retry.receive(.pageEnd(token: 2, id: 258, count: 1), storeId: 42), .finished(258, [records[1]]))
+    }
+
+    func testBacklogContinuesAfterEachFullPage() {
+        let page = (1...240).map { id in
+            HealthRecord(id: UInt32(id), type: .steps, start: records[0].start, duration: 60, value: 10)
+        }
+        var transfer = HealthTransfer(storeId: 52, after: 0, token: 8)
+        var archive = HealthArchive(file: nil)
+        archive.use(storeId: 52)
+        for start in stride(from: 0, to: page.count, by: 30) {
+            let batch = Array(page[start..<start + 30])
+            XCTAssertEqual(transfer.receive(.pageRecords(token: 8, count: batch.count, records: batch), storeId: 52),
+                           .receiving)
+        }
+        let end = transfer.receive(.pageEnd(token: 8, id: 240, count: 240), storeId: 52)
+        guard case .finished(let id, let saved) = end else { return XCTFail("Expected a complete page") }
+        XCTAssertTrue(archive.add(saved, upTo: id, now: records[0].endDate))
+        let next = HealthTransfer(storeId: 52, after: archive.lastId, token: 9)
+        XCTAssertEqual(next.request, SyncProtocol.readPage(after: 240, storeId: 52, token: 9))
+        XCTAssertEqual(archive.records.count, 240)
+    }
+
+    func testOldStoreFramesCannotFinishTheNewStoreTransfer() {
+        var transfer = HealthTransfer(storeId: 52, after: 0, token: 9)
+        XCTAssertEqual(transfer.receive(.pageEnd(token: 9, id: 258, count: 0), storeId: 42), .ignored)
+        XCTAssertEqual(transfer.request, SyncProtocol.readPage(after: 0, storeId: 52, token: 9))
+        XCTAssertEqual(transfer.receive(.pageRecords(token: 9, count: 1, records: [records[0]]), storeId: 52), .receiving)
+        XCTAssertEqual(transfer.receive(.pageEnd(token: 9, id: 7, count: 1), storeId: 52), .finished(7, [records[0]]))
+    }
+
+    func testHealthSyncMessages() throws {
+        XCTAssertEqual(
+            String(data: HealthSyncStatus.request(id: 4), encoding: .utf8),
+            #"{"id":4,"t":"health-sync?"}"#
+        )
+        XCTAssertEqual(
+            String(data: HealthSyncStatus.request(id: 5, turnOn: true), encoding: .utf8),
+            #"{"id":5,"on":true,"t":"health-sync?"}"#
+        )
+        let json = """
+            {"t":"health-sync","id":5,"store":1234567890123456789,"recording":false,
+             "missing":["android.permission.BODY_SENSORS_BACKGROUND"],"waiting":0,
+             "latest":{"1":1765325100},"synced":1765325200,"finish":"Finish on the watch."}
+            """
+        let status = try XCTUnwrap(HealthSyncStatus(Data(json.utf8)))
+        XCTAssertEqual(status.store, 1_234_567_890_123_456_789)
+        XCTAssertFalse(status.recording)
+        XCTAssertEqual(status.waiting, 0)
+        XCTAssertEqual(status.missing, ["android.permission.BODY_SENSORS_BACKGROUND"])
+        XCTAssertEqual(status.latestDate(for: .steps), Date(timeIntervalSince1970: 1_765_325_100))
+        XCTAssertNil(status.latestDate(for: .heartRate))
+        XCTAssertEqual(status.lastSync, Date(timeIntervalSince1970: 1_765_325_200))
+        XCTAssertEqual(status.finish, "Finish on the watch.")
+        XCTAssertNil(status.stress)
+        let sdkMissing = Data(#"{"t":"health-sync","id":6,"store":1,"recording":true,"missing":[],"stress":{"available":false,"status":"SDK missing"}}"#.utf8)
+        XCTAssertEqual(HealthSyncStatus(sdkMissing)?.stress?.available, false)
+        XCTAssertEqual(HealthSyncStatus(sdkMissing)?.stress?.status, "SDK missing")
+        XCTAssertNil(HealthSyncStatus(Data(#"{"t":"health-sync","id":5}"#.utf8)))
+        XCTAssertNil(HealthSyncStatus(Data(#"{"t":"state","recording":false}"#.utf8)))
     }
 }
 
@@ -80,6 +190,38 @@ final class HealthArchiveTests: XCTestCase {
         XCTAssertEqual(restored.records.map(\.id), [1, 2, 3])
         XCTAssertEqual(restored.lastId, 3)
         XCTAssertEqual(restored.storeId, .max)
+    }
+
+    func testChangedStoreAcceptsLowerIdsAndReplacesTheOldArchive() {
+        var archive = HealthArchive(file: file)
+        archive.use(storeId: 42)
+        XCTAssertTrue(archive.add([record(258, at: -300)], upTo: 258, now: now))
+        archive.use(storeId: 52)
+        XCTAssertTrue(archive.add([], upTo: 0, now: now))
+        let empty = HealthArchive(file: file)
+        XCTAssertEqual(empty.storeId, 52)
+        XCTAssertEqual(empty.lastId, 0)
+        XCTAssertTrue(empty.records.isEmpty)
+        XCTAssertTrue(archive.add([record(1, .heartRate, at: -60)], upTo: 1, now: now))
+        let restored = HealthArchive(file: file)
+        XCTAssertEqual(restored.records.map(\.id), [1])
+        XCTAssertEqual(restored.records.map(\.type), [.heartRate])
+    }
+
+    func testReplacedWatchHistoryStaysAvailableForHealthExport() {
+        defer { try? FileManager.default.removeItem(at: file.deletingPathExtension().appendingPathExtension("retained")) }
+        var archive = HealthArchive(file: file)
+        archive.use(storeId: 42)
+        XCTAssertTrue(archive.add([record(258, at: -300)], upTo: 258, now: now))
+        XCTAssertTrue(archive.retainForHealth())
+        archive.use(storeId: 52)
+        XCTAssertTrue(archive.add([record(1, .heartRate, at: -60)], upTo: 1, now: now))
+        let restored = HealthArchive(file: file)
+        XCTAssertEqual(restored.storeId, 52)
+        let retired = restored.retainedForHealth(now: now)
+        XCTAssertEqual(retired.map(\.storeId), [42])
+        XCTAssertEqual(retired.first?.records.map(\.id), [258])
+        XCTAssertTrue(restored.retainedForHealth(now: now.addingTimeInterval(31 * 86_400)).isEmpty)
     }
 
     func testAnInterruptedSaveIsIgnored() throws {
@@ -167,6 +309,53 @@ final class HealthArchiveTests: XCTestCase {
     }
 }
 
+final class HealthExportProgressTests: XCTestCase {
+    private let steps = HealthRecord(id: 19, type: .steps, start: 1_765_324_800, duration: 60, value: 12)
+    private let heart = HealthRecord(id: 8, type: .heartRate, start: 1_765_324_805, duration: 0, value: 75)
+
+    func testPermissionGrantedLaterPicksUpEarlierRecords() {
+        var progress = HealthExportProgress()
+        let savedAt = Date(timeIntervalSince1970: 1_765_325_000)
+        progress.complete(.steps, store: 42, through: steps.id, savedAt: savedAt)
+        XCTAssertEqual(progress.pending([steps], kind: .steps, store: 42, canWrite: true, locked: false), [])
+        XCTAssertEqual(progress.pending([heart], kind: .heartRate, store: 42, canWrite: false, locked: false), [])
+        XCTAssertEqual(progress.cursor(for: .heartRate, store: 42), 0)
+        XCTAssertNil(progress.lastSaved[.heartRate])
+        XCTAssertEqual(progress.pending([heart], kind: .heartRate, store: 42, canWrite: true, locked: false), [heart])
+        XCTAssertEqual(progress.lastSaved[.steps], savedAt)
+    }
+
+    func testLockedPhoneLeavesPendingDataAcrossARestart() throws {
+        var progress = HealthExportProgress()
+        progress.complete(.heartRate, store: 42, through: 7, savedAt: .now)
+        XCTAssertEqual(progress.pending([heart], kind: .heartRate, store: 42, canWrite: true, locked: true), [])
+        let stored = try JSONEncoder().encode(progress)
+        let restored = try JSONDecoder().decode(HealthExportProgress.self, from: stored)
+        XCTAssertEqual(restored.cursor(for: .heartRate, store: 42), 7)
+        XCTAssertEqual(restored.pending([heart], kind: .heartRate, store: 42, canWrite: true, locked: false), [heart])
+    }
+
+    func testReinstalledWatchHasAnIndependentCursor() {
+        var progress = HealthExportProgress()
+        progress.complete(.heartRate, store: 42, through: 800, savedAt: .now)
+        XCTAssertEqual(progress.pending([heart], kind: .heartRate, store: 52, canWrite: true, locked: false), [heart])
+        progress.complete(.heartRate, store: 52, through: heart.id, savedAt: .now)
+        XCTAssertEqual(progress.cursor(for: .heartRate, store: 42), 800)
+        XCTAssertEqual(progress.cursor(for: .heartRate, store: 52), heart.id)
+    }
+
+    func testReplayResetsProgressButKeepsLastSaveDate() {
+        var progress = HealthExportProgress()
+        let date = Date(timeIntervalSince1970: 1_765_325_000)
+        progress.complete(.steps, store: 42, through: steps.id, savedAt: date)
+        progress.workouts[19] = [.workouts, .routes]
+        progress.reset()
+        XCTAssertEqual(progress.pending([steps], kind: .steps, store: 42, canWrite: true, locked: false), [steps])
+        XCTAssertTrue(progress.workouts.isEmpty)
+        XCTAssertEqual(progress.lastSaved[.steps], date)
+    }
+}
+
 @MainActor
 final class HealthExporterTests: XCTestCase {
     private func sample(_ type: HealthType, _ value: Float) -> HKSample? {
@@ -174,6 +363,47 @@ final class HealthExporterTests: XCTestCase {
             HealthRecord(id: 9, type: type, start: 1_765_324_800, duration: 300, value: value),
             storeId: 4, device: nil
         )
+    }
+
+    func testExportsMeasuredSdnnOnlyAndUsesAStableIdentifier() throws {
+        var record = HealthRecord(id: 11, type: .hrvSDNN, start: 1_765_324_800, duration: 60, value: 20)
+        let sdnn = try XCTUnwrap(HealthExporter.sample(record, storeId: 52, device: nil) as? HKQuantitySample)
+        XCTAssertEqual(sdnn.quantityType.identifier, HKQuantityTypeIdentifier.heartRateVariabilitySDNN.rawValue)
+        XCTAssertEqual(sdnn.quantity.doubleValue(for: .secondUnit(with: .milli)), 20, accuracy: 0.001)
+        XCTAssertEqual(sdnn.metadata?[HKMetadataKeySyncIdentifier] as? String, "notwearable-52-11")
+        record.type = .stress
+        XCTAssertNil(HealthExporter.sample(record, storeId: 52, device: nil))
+        record.type = .hrvRMSSD
+        XCTAssertNil(HealthExporter.sample(record, storeId: 52, device: nil))
+    }
+
+    func testReplayUsesTheSameSyncIdAndVersionAcrossPermissionChanges() throws {
+        let record = HealthRecord(id: 19, type: .steps, start: 1_765_324_800, duration: 60, value: 12)
+        let first = try XCTUnwrap(HealthExporter.sample(record, storeId: 42, device: nil))
+        let replay = try XCTUnwrap(HealthExporter.sample(record, storeId: 42, device: nil))
+        let reinstalled = try XCTUnwrap(HealthExporter.sample(record, storeId: 52, device: nil))
+        XCTAssertEqual(first.metadata?[HKMetadataKeySyncIdentifier] as? String,
+                       replay.metadata?[HKMetadataKeySyncIdentifier] as? String)
+        XCTAssertEqual(first.metadata?[HKMetadataKeySyncVersion] as? Int, replay.metadata?[HKMetadataKeySyncVersion] as? Int)
+        XCTAssertNotEqual(first.metadata?[HKMetadataKeySyncIdentifier] as? String,
+                          reinstalled.metadata?[HKMetadataKeySyncIdentifier] as? String)
+    }
+
+    func testDailyEnergySkipsEveryIntervalOverlappingWorkoutEnergy() throws {
+        let record = HealthRecord(id: 19, type: .calories, start: 1_765_324_800, duration: 600, value: 30)
+        let active = try XCTUnwrap(HealthExporter.estimatedActiveEnergy(record, weight: 60, workouts: []))
+        XCTAssertEqual(active, 20, accuracy: 0.001)
+        let overlapsStart = DateInterval(start: record.startDate.addingTimeInterval(-60), duration: 120)
+        let overlapsEnd = DateInterval(start: record.endDate.addingTimeInterval(-60), duration: 120)
+        let contained = DateInterval(start: record.startDate.addingTimeInterval(60), duration: 60)
+        for workout in [overlapsStart, overlapsEnd, contained] {
+            XCTAssertNil(HealthExporter.estimatedActiveEnergy(record, weight: 60, workouts: [workout]))
+        }
+        let adjacent = DateInterval(start: record.endDate, duration: 120)
+        XCTAssertEqual(HealthExporter.estimatedActiveEnergy(record, weight: 60, workouts: [adjacent]), active)
+        let resting = HealthRecord(id: 20, type: .calories, start: record.start, duration: 600, value: 8)
+        XCTAssertNil(HealthExporter.estimatedActiveEnergy(resting, weight: 60, workouts: []))
+        XCTAssertNil(HealthExporter.sample(record, storeId: 42, device: nil))
     }
 
     func testSamples() throws {
@@ -247,78 +477,6 @@ final class SpokenReminderTests: XCTestCase {
         let date = try! XCTUnwrap(due)
         XCTAssertTrue(Calendar.current.isDateInTomorrow(date))
         XCTAssertEqual(Calendar.current.component(.hour, from: date), 17)
-    }
-}
-
-final class VerseTests: XCTestCase {
-    func testReadsTheService() throws {
-        let json = """
-        {"code":200,"status":"OK","data":[{"number":6095,"text":"فَإِنَّ مَعَ ٱلْعُسْرِ يُسْرًا","edition":{"identifier":"quran-uthmani"},"surah":{"number":94,"englishName":"Ash-Sharh"},"numberInSurah":5},{"number":6095,"text":"For indeed, with hardship [will be] ease.","edition":{"identifier":"en.sahih"},"surah":{"number":94,"englishName":"Ash-Sharh"},"numberInSurah":5}]}
-        """
-        let verse = try XCTUnwrap(DailyVerse.parse(Data(json.utf8)))
-        XCTAssertEqual(verse.english, "For indeed, with hardship [will be] ease.")
-        XCTAssertEqual(verse.reference, "Ash-Sharh 94:5")
-        XCTAssertFalse(verse.arabic.isEmpty)
-    }
-
-    func testEveryReferenceIsAVerse() {
-        for reference in DailyVerse.references {
-            let parts = reference.split(separator: ":").compactMap { Int($0) }
-            XCTAssertEqual(parts.count, 2, reference)
-            XCTAssertTrue((1...114).contains(parts[0]), reference)
-        }
-        XCTAssertEqual(Set(DailyVerse.references).count, DailyVerse.references.count)
-    }
-
-    @MainActor
-    func testADifferentVerseTomorrow() {
-        let today = Date.now, tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
-        XCTAssertNotEqual(DailyVerse.reference(for: today), DailyVerse.reference(for: tomorrow))
-    }
-}
-
-final class PrayerTimesTests: XCTestCase {
-    private var settings: FaithSettings {
-        var settings = FaithSettings()
-        settings.prayersOn = true
-        settings.method = .dubai
-        settings.latitude = 24.45
-        settings.longitude = 54.38
-        return settings
-    }
-
-    private var calendar: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Asia/Dubai")!
-        return calendar
-    }
-
-    func testADayInOrder() throws {
-        let noon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 12)))
-        let day = try XCTUnwrap(PrayerDay(on: noon, settings: settings, calendar: calendar))
-        XCTAssertEqual(day.times.map(\.name), PrayerDay.Name.allCases)
-        XCTAssertEqual(day.times.map(\.date), day.times.map(\.date).sorted())
-        XCTAssertEqual(day.prayers.count, 5)
-        // Abu Dhabi in December: Fajr a little after 5, Maghrib before 6
-        XCTAssertEqual(calendar.component(.hour, from: day.times[0].date), 5)
-        XCTAssertEqual(calendar.component(.hour, from: day.times[4].date), 17)
-    }
-
-    func testAfterIshaComesTomorrowsFajr() throws {
-        let late = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 23)))
-        let next = try XCTUnwrap(PrayerDay.next(after: late, settings: settings, calendar: calendar))
-        XCTAssertEqual(next.name, .fajr)
-        XCTAssertEqual(calendar.component(.day, from: next.date), 15)
-    }
-
-    func testNoTimesWithoutAPlace() {
-        XCTAssertNil(PrayerDay(on: .now, settings: FaithSettings()))
-    }
-
-    func testOffUnlessTurnedOn() {
-        let settings = FaithSettings()
-        XCTAssertFalse(settings.verseOn)
-        XCTAssertFalse(settings.prayersOn)
     }
 }
 

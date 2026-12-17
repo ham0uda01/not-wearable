@@ -56,3 +56,6 @@ ios/Widget/*.entitlements
 
 # The built apps: they are on the releases page
 *.apk
+
+# Locally licensed Samsung Health Sensor SDK
+/app/libs/samsung-health-sensor-api.aar

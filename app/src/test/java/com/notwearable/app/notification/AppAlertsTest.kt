@@ -1,5 +1,6 @@
 package com.notwearable.app.notification
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -28,6 +29,53 @@ class AppAlertsTest {
         assertEquals(AppMode.OFF, rules.modeOf(shop))
         // Turned on by hand, it stays on
         assertEquals(AppMode.BUZZ, rules.with(shop, AppMode.BUZZ).meeting(shop).modeOf(shop))
+    }
+
+    @Test
+    fun `adding before the first notification keeps the chosen mode`() {
+        val edit = AppAlerts.AppEdit.parse(JSONObject()
+            .put("action", "add").put("app", chat).put("name", "Chat").put("mode", "silent")
+            .put("icon", "https://is1-ssl.mzstatic.com/chat.png")) as AppAlerts.AppEdit.Add
+        val rules = AppAlerts.Rules(newApps = AppMode.OFF).with(edit.app, edit.mode)
+
+        assertEquals("https://is1-ssl.mzstatic.com/chat.png", edit.icon)
+        assertEquals(listOf(AppAlerts.ListedApp(chat, "Chat", AppMode.SILENT)),
+            AppAlerts.listedApps(rules, listOf(chat to edit.name)))
+        assertEquals(chat, rules.existingId(chat.lowercase()))
+        assertEquals(AppMode.SILENT, rules.meeting(chat).modeOf(chat))
+    }
+
+    @Test
+    fun `forget clears the app rule and the next notification uses the current default`() {
+        for (previous in AppMode.entries) {
+            val rules = AppAlerts.Rules(newApps = AppMode.SILENT).with(chat, previous).with(shop, AppMode.BUZZ)
+            val forgotten = rules.without(chat)
+
+            assertFalse(chat in forgotten.seen || chat in forgotten.off || chat in forgotten.silent)
+            assertEquals(listOf(shop), AppAlerts.listedApps(forgotten, emptyList()).map { it.id })
+            val next = forgotten.meeting(chat)
+            assertEquals(AppMode.SILENT, next.modeOf(chat))
+            assertEquals(setOf(chat, shop), AppAlerts.listedApps(next, emptyList()).map { it.id }.toSet())
+            assertEquals(AppMode.BUZZ, next.modeOf(shop))
+        }
+    }
+
+    @Test
+    fun `blocking keeps the app known and off even when new apps buzz`() {
+        val rules = AppAlerts.Rules(newApps = AppMode.BUZZ).meeting(chat).with(chat, AppMode.OFF)
+        assertTrue(chat in rules.seen)
+        assertEquals(AppMode.OFF, rules.meeting(chat).modeOf(chat))
+        assertEquals(AppMode.OFF, AppAlerts.listedApps(rules, listOf(chat to "Chat")).single().mode)
+    }
+
+    @Test
+    fun `new commands keep removal distinct from a legacy mode edit`() {
+        val request = JSONObject().put("app", shop).put("mode", "off")
+        assertNull(AppAlerts.AppEdit.parse(request))
+        assertEquals(AppAlerts.AppEdit.Remove(shop), AppAlerts.AppEdit.parse(request.put("action", "remove")))
+        assertNull(AppAlerts.AppEdit.parse(request.put("action", "add")))
+        request.put("name", "Shop").put("icon", "https://not-apple.example/icon.png")
+        assertEquals(AppAlerts.AppEdit.Add(shop, "Shop", AppMode.OFF, null), AppAlerts.AppEdit.parse(request))
     }
 
     @Test

@@ -38,6 +38,7 @@ class HealthStore private constructor(context: Context) :
         ?: Random.nextLong(1, Long.MAX_VALUE).also { prefs.edit().putLong(KEY_STORE_ID, it).apply() }
 
     private val _revision = MutableStateFlow(0)
+    @Volatile var writeProblem: String? = null
 
     /** Changes whenever records are added or acknowledged. */
     val revision: StateFlow<Int> = _revision.asStateFlow()
@@ -79,14 +80,23 @@ class HealthStore private constructor(context: Context) :
         } finally {
             db.endTransaction()
         }
+        writeProblem = null
         _revision.value++
     }
 
     @Synchronized
-    fun after(id: Long, limit: Int): List<HealthRecord> =
+    fun addHeartRate(record: HealthRecord): Boolean {
+        val spaced = HealthThinning.spaceHeartRates(listOf(record), newestStart(HealthType.HEART_RATE))
+        if (spaced.isEmpty()) return false
+        add(spaced)
+        return true
+    }
+
+    @Synchronized
+    fun after(id: Long, limit: Int, through: Long): List<HealthRecord> =
         readableDatabase.query(
             "records", arrayOf("id", "type", "start", "end", "value"),
-            "id > ?", arrayOf(id.toString()), null, null, "id", limit.toString()
+            "id > ? AND id <= ?", arrayOf(id.toString(), through.toString()), null, null, "id", limit.toString()
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
@@ -101,10 +111,22 @@ class HealthStore private constructor(context: Context) :
             }
         }
 
-    /** The newest id ever given out, also if that record has since been deleted. */
-    fun newestId(): Long = number("SELECT seq FROM sqlite_sequence WHERE name = 'records'").toLong()
+    /** SQLite can advance its sequence when a duplicate is ignored. Advertise an actual row. */
+    fun newestId(): Long = number("SELECT MAX(id) FROM records").toLong()
 
     fun waitingCount(): Int = number("SELECT COUNT(*) FROM records WHERE id > $ackedId").toInt()
+
+    data class SyncStatus(val waiting: Int, val ackedAt: Long, val latest: Map<HealthType, Long>)
+
+    @Synchronized
+    fun syncStatus(): SyncStatus {
+        val latest = readableDatabase.rawQuery("SELECT type, MAX(end) FROM records GROUP BY type", null).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) HealthType.of(cursor.getInt(0))?.let { put(it, cursor.getLong(1)) }
+            }
+        }
+        return SyncStatus(waitingCount(), ackedAt, latest)
+    }
 
     fun total(type: HealthType, since: Long): Double =
         number("SELECT SUM(value) FROM records WHERE type = ${type.code} AND start >= $since")
@@ -134,6 +156,16 @@ class HealthStore private constructor(context: Context) :
             } else null
         }
 
+    fun latest(type: HealthType): HealthRecord? =
+        readableDatabase.query(
+            "records", arrayOf("id", "start", "end", "value"), "type = ?",
+            arrayOf(type.code.toString()), null, null, "start DESC", "1"
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                HealthRecord(type, cursor.getLong(1), cursor.getLong(2), cursor.getDouble(3), cursor.getLong(0))
+            } else null
+        }
+
     /** Records of one type that end at or after [since], oldest first; for the health alerts. */
     @Synchronized
     fun recent(type: HealthType, since: Long): List<HealthRecord> =
@@ -151,7 +183,8 @@ class HealthStore private constructor(context: Context) :
     @Synchronized
     fun acknowledge(id: Long) {
         // Never past what exists: a wrong id must not make the watch skip future records
-        val acked = id.coerceAtMost(newestId()).coerceAtLeast(ackedId)
+        val acked = id.coerceAtMost(newestId())
+        if (acked <= ackedId) return
         prefs.edit()
             .putLong(KEY_ACKED_ID, acked)
             .putLong(KEY_ACKED_AT, System.currentTimeMillis() / 1000)

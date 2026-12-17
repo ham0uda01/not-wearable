@@ -7,7 +7,7 @@ This is a personal project: free, open source and made in spare time. It has not
 ## What it does
 
 - **Watch:** iPhone notifications, calls, message replies, music, camera remote, weather, calendar, find my watch or iPhone, and watch settings from the iPhone.
-- **Health:** steps, heart rate, sleep, workouts with maps, goals, water, food, mood and medication, saved to Apple Health if you allow it.
+- **Health:** steps, heart rate, sleep, workouts with maps, goals, water, food, mood and medication, saved to Apple Health if you allow it. An optional build with Samsung's Sensor SDK adds a stress estimate.
 - **Buds:** battery, noise cancelling, ambient sound, equalizer, touch controls, widgets and Dynamic Island.
 
 Samsung keeps ECG, blood pressure, blood oxygen and sleep stages to its own app.
@@ -18,7 +18,7 @@ Samsung keeps ECG, blood pressure, blood oxygen and sleep stages to its own app.
 |---|---|
 | iPhone | iOS 17 or newer |
 | Galaxy Watch4 and newer | Wear OS 4 or newer. The project it comes from was used on a Watch7; this version's new features still need testing |
-| Galaxy Buds4 Pro | Main model. Noise modes tested from a Mac, not yet from an iPhone |
+| Galaxy Buds4 Pro | Main model. Noise control works through a Galaxy Watch, which iPhone 17 and newer need for it |
 | Galaxy Buds3 Pro | Reported to work by Pinna |
 | Galaxy Buds2 Pro | Mixed reports |
 | Galaxy Buds FE, Buds3 FE | Battery only, by reports |
@@ -46,7 +46,9 @@ More detail and help: [SETUP.md](SETUP.md).
 
 ## Privacy
 
-No account, no ads, no tracking, no server. The watch, Buds and iPhone talk directly over Bluetooth. Only these go online: app icons and names (App Store), watch app updates (GitHub), and, if you turn them on, the weather (Open-Meteo), the daily verse (AlQuran Cloud) and maps (Apple).
+No account, no ads, no tracking, no server. The watch, Buds and iPhone talk directly over Bluetooth. Only these go online: app icons and names (App Store), watch app updates (GitHub), and, if you turn them on, the weather (Open-Meteo) and maps (Apple).
+
+In **Watch > Notifications > App Notifications > Add App**, only the text you type is sent to Apple's App Store search. Icons returned by Apple are loaded from its artwork service. The built-in Apple app list and the filter for apps already on your watch work locally. App choices travel between your watch and iPhone over Bluetooth.
 
 ## Credits
 
@@ -57,7 +59,7 @@ Not Wearable is built on the work of others:
 - [Pinna](https://github.com/ZASAonSK/Pinna): how Galaxy Buds talk to an iPhone ([MIT](docs/licenses/Pinna.txt)).
 - [PairFree](https://github.com/Omega-Destroyer/PairFree), [GalaxyBudsClient](https://github.com/timschneeb/GalaxyBudsClient) and [BudsBar](https://github.com/PROVE1352/BudsBar): references for the Buds' Bluetooth messages.
 - [Loxis](https://github.com/geclon/Loxis) by geclon: ideas for replies, contacts and sharing.
-- [Adhan](https://github.com/batoulapps/adhan-swift) by Batoul Apps ([MIT](docs/licenses/Adhan.txt)), [Inter](https://github.com/rsms/inter) ([SIL Open Font License](docs/licenses/Inter.txt)), [AlQuran Cloud](https://alquran.cloud) and [Open-Meteo](https://open-meteo.com).
+- [Inter](https://github.com/rsms/inter) ([SIL Open Font License](docs/licenses/Inter.txt)) and [Open-Meteo](https://open-meteo.com).
 
 ## Licence
 

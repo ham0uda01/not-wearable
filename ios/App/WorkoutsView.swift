@@ -2,14 +2,70 @@ import Charts
 import MapKit
 import SwiftUI
 
-/// The training log: how the week is going, then every workout with its map.
-struct WorkoutsView: View {
-    @EnvironmentObject private var companion: Companion
+/// A bounded preview of the workout library, which is already ordered newest first.
+struct RecentWorkoutsSection: View {
+    @ObservedObject var library: WorkoutLibrary
 
-    var body: some View { WorkoutFeed(library: companion.library) }
+    var recent: ArraySlice<Workout> { library.workouts.prefix(3) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Workouts")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                NavigationLink("See All") { WorkoutFeed(library: library) }
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityLabel("See All Workouts")
+            }
+            if recent.isEmpty {
+                Text("No workouts yet.").font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(recent) { workout in
+                NavigationLink { WorkoutView(workout: workout, library: library) } label: {
+                    RecentWorkoutCard(workout: workout, name: library.name(of: workout))
+                }
+                .buttonStyle(PressStyle())
+            }
+        }
+    }
 }
 
-private struct WorkoutFeed: View {
+private struct RecentWorkoutCard: View {
+    let workout: Workout
+    let name: String
+
+    var body: some View {
+        let units = DistanceUnits.current
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(name, systemImage: workout.sport.symbol)
+                    .font(.headline)
+                Text(workout.startDate, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if workout.distance > 50 {
+                    Text("\(units.distance(workout.distance)) \(units.name) · \(workout.active.clock)")
+                        .font(.footnote).monospacedDigit()
+                } else {
+                    Text(workout.active.clock).font(.footnote).monospacedDigit()
+                }
+            }
+            Spacer(minLength: 0)
+            if workout.hasRoute {
+                RoutePicture(workout: workout)
+                    .frame(width: 104, height: 76)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+        .card()
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The full training log, pushed on the caller's navigation stack.
+struct WorkoutFeed: View {
     @ObservedObject var library: WorkoutLibrary
     @EnvironmentObject private var companion: Companion
     @State private var sport: SportGroup = .all
@@ -31,51 +87,48 @@ private struct WorkoutFeed: View {
 
     var body: some View {
         let shown = library.workouts.filter { sport.contains($0.sport) }
-        NavigationStack {
-            ScrollView {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                if !library.workouts.isEmpty {
+                    Picker("Sport", selection: $sport) {
+                        ForEach(SportGroup.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    WeeklyCard(workouts: shown)
+                }
+                HStack(spacing: 12) {
+                    NavigationLink { RecordsView(library: library) } label: {
+                        ShortcutCard(title: "Records", symbol: "trophy.fill", color: .yellow)
+                    }
+                    NavigationLink { HeatmapView(workouts: library.workouts) } label: {
+                        ShortcutCard(title: "All Routes", symbol: "map.fill", color: .green)
+                    }
+                }
+                .buttonStyle(PressStyle())
                 if library.workouts.isEmpty {
                     ContentUnavailableView(
                         "No Workouts Yet", systemImage: "figure.run",
-                        description: Text("Start one with the Workout app on your watch. It shows up here with its map when you finish.")
+                        description: Text("Start one with the Workout app on your watch. It shows up here when you finish.")
                     )
-                    .padding(.top, 80)
-                } else {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        Picker("Sport", selection: $sport) {
-                            ForEach(SportGroup.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        WeeklyCard(workouts: shown)
-                        HStack(spacing: 12) {
-                            NavigationLink { RecordsView(library: library) } label: {
-                                ShortcutCard(title: "Records", symbol: "trophy.fill", color: .yellow)
-                            }
-                            NavigationLink { HeatmapView(workouts: library.workouts) } label: {
-                                ShortcutCard(title: "All Routes", symbol: "map.fill", color: .green)
-                            }
-                        }
-                        .buttonStyle(PressStyle())
-                        if shown.isEmpty {
-                            Text("No workouts of this kind yet").foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity).padding(.top, 24)
-                        }
-                        ForEach(shown) { workout in
-                            NavigationLink { WorkoutView(workout: workout, library: library) } label: {
-                                WorkoutCard(workout: workout, name: library.name(of: workout))
-                            }
-                            .buttonStyle(PressStyle())
-                        }
+                } else if shown.isEmpty {
+                    Text("No workouts of this kind yet").foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.top, 24)
+                }
+                ForEach(shown) { workout in
+                    NavigationLink { WorkoutView(workout: workout, library: library) } label: {
+                        WorkoutCard(workout: workout, name: library.name(of: workout))
                     }
-                    .padding(.horizontal)
-                    .padding(.bottom, 24)
+                    .buttonStyle(PressStyle())
                 }
             }
-            .background(Theme.page)
-            .navigationTitle("Workouts")
-            .toolbar {
-                NavigationLink { RunPlansView(plans: companion.plans) } label: {
-                    Label("Running Plans", systemImage: "list.bullet.clipboard")
-                }
+            .padding(.horizontal)
+            .padding(.bottom, 24)
+        }
+        .background(Theme.page)
+        .navigationTitle("Workouts")
+        .toolbar {
+            NavigationLink { RunPlansView(plans: companion.plans) } label: {
+                Label("Running Plans", systemImage: "list.bullet.clipboard")
             }
         }
     }
@@ -239,6 +292,12 @@ private struct RoutePicture: View {
     let workout: Workout
     @State private var image: UIImage?
 
+    private struct Snapshot: Equatable {
+        let workout: UInt32
+        let size: CGSize
+        let colorScheme: ColorScheme
+    }
+
     var body: some View {
         GeometryReader { space in
             ZStack {
@@ -248,9 +307,10 @@ private struct RoutePicture: View {
                         .frame(width: space.size.width, height: space.size.height)
                 }
             }
-            .task(id: "\(workout.id)\(colorScheme)") {
-                guard space.size.width > 10 else { return }
-                image = await RouteMap.picture(of: workout, size: space.size, scale: 3, dark: colorScheme == .dark)
+            .task(id: Snapshot(workout: workout.id, size: space.size, colorScheme: colorScheme)) {
+                guard space.size.width > 10, space.size.height > 10 else { return }
+                let snapshot = await RouteMap.picture(of: workout, size: space.size, scale: 3, dark: colorScheme == .dark)
+                if !Task.isCancelled { image = snapshot }
             }
         }
         .accessibilityLabel("Map of the route")

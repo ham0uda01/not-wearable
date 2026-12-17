@@ -10,6 +10,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -19,6 +22,7 @@ import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
 import com.notwearable.app.phone.BudsMessage
 import com.notwearable.app.phone.BudsRemote
+import com.notwearable.app.phone.BudsTarget
 import com.notwearable.app.ui.components.CapsuleButton
 import com.notwearable.app.ui.components.Footnote
 import com.notwearable.app.ui.components.Platter
@@ -86,7 +90,45 @@ fun BudsScreen() {
                 }
                 item { Footnote(last?.let { "Last sent · $it" } ?: "No noise mode sent yet") }
             }
+            for (control in remote.target?.controls.orEmpty()) {
+                if (control.id == BudsTarget.NOISE || control.id == BudsTarget.AMBIENT) continue
+                item { SectionHeader(control.title) }
+                if (control.isRing) {
+                    item { RingButtons(control, remote.canSend) }
+                    continue
+                }
+                // Short labels, such as levels, On and Off, share a row
+                val perRow = if (control.options.all { it.title.length <= 3 }) 3 else 1
+                for (options in control.options.withIndex().chunked(perRow)) {
+                    item(key = "${control.id}${options.first().index}") {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            for ((index, option) in options) {
+                                Box(Modifier.weight(1f)) {
+                                    CapsuleButton(
+                                        option.title, color = SystemColors.Blue.takeIf { control.on == index },
+                                        enabled = remote.canSend
+                                    ) { BudsRemote.choose(control, index) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+/** The sound is loud, so the first tap only asks. */
+@Composable
+private fun RingButtons(control: BudsTarget.Control, enabled: Boolean) {
+    var asking by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (asking) Footnote("It’s loud. Take both earbuds out of your ears first.")
+        CapsuleButton(if (asking) "Ring Now" else "Ring Earbuds", enabled = enabled) {
+            if (asking) BudsRemote.choose(control, 0)
+            asking = !asking
+        }
+        CapsuleButton("Stop", enabled = enabled) { BudsRemote.choose(control, 1) }
     }
 }
 

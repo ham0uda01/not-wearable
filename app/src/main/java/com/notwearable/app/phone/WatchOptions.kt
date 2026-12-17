@@ -3,6 +3,9 @@ package com.notwearable.app.phone
 import android.content.Context
 import com.notwearable.app.health.HealthAlertConfig
 import com.notwearable.app.health.HealthAlertSettings
+import com.notwearable.app.health.HealthMeasurementSettings
+import com.notwearable.app.health.HealthRecorder
+import com.notwearable.app.health.HeartRateService
 import com.notwearable.app.notification.NotificationSounds
 import com.notwearable.app.notification.NotificationSpeech
 import com.notwearable.app.notification.VibrationPattern
@@ -19,7 +22,20 @@ object WatchOptions {
     fun fill(context: Context, json: JSONObject) {
         val settings = SettingsManager(context)
         val speech = NotificationSpeech.settings(context)
+        val measurement = HealthMeasurementSettings.state.value
         json.put("health", health(HealthAlertSettings.current(context)))
+            .put("measurement", JSONObject()
+                .put("mode", measurement.mode.code)
+                .put("stepsDistance", measurement.stepsDistance)
+                .put("floors", measurement.floors)
+                .put("heartRate", measurement.heartRate)
+                .put("sleep", measurement.sleep)
+                .put("status", when {
+                    !HealthRecorder.isEnabled(context) -> "Turn on Record Health to use these settings."
+                    !measurement.heartRate -> null
+                    measurement.usesSensor -> HeartRateService.status.value
+                    else -> null
+                }))
             .put("leftBehind", settings.leftBehindMode.code)
             .put("vibration", settings.isVibrationEnabled)
             .put("pattern", settings.currentVibrationPattern.code)
@@ -56,6 +72,7 @@ object WatchOptions {
         val settings = SettingsManager(context)
         when (json.opt("group")) {
             "health" -> HealthAlertSettings.update(context) { editHealth(it, field, value) ?: it }
+            "measurement" -> HealthMeasurementSettings.edit(context, field, value)
             "speech" -> NotificationSpeech.edit(context, field, value, json.opt("app") as? String)
             "advanced" -> if (field == "leftBehind") {
                 SettingsManager.LeftBehindMode.of(value as? String)?.let(settings::setLeftBehindMode)

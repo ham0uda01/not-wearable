@@ -97,9 +97,7 @@ struct MoodHistoryView: View {
         let days = Dictionary(grouping: wellness.log.moods) { calendar.startOfDay(for: $0.date) }
         ThemedList {
             if #available(iOS 18.0, *) {
-                MoodHealthToggle(health: link.health) {
-                    await wellness.syncHealth(link.health, watch: link.details?.model)
-                }
+                MoodHealthToggle(health: link.health)
             }
             ForEach(days.keys.sorted(by: >), id: \.self) { day in
                 Section(day.formatted(date: .complete, time: .omitted)) {
@@ -122,21 +120,18 @@ struct MoodHistoryView: View {
 @available(iOS 18.0, *)
 private struct MoodHealthToggle: View {
     @ObservedObject var health: HealthExporter
-    let onSave: @MainActor () async -> Void
-    @State private var isOn = UserDefaults.standard.bool(forKey: HealthExporter.moodKey)
-
     var body: some View {
         Section {
-            Toggle("Save to Apple Health", isOn: $isOn)
-                .disabled(health.state != .on)
-                .onChange(of: isOn) { _, on in
-                    Task {
-                        await health.saveMood(on)
-                        if on { await onSave() }
-                    }
-                }
+            Toggle("Save to Apple Health", isOn: Binding(
+                get: { health.exportsMood },
+                set: { on in Task { await health.saveMood(on) } }
+            ))
+            .disabled(!health.isOn)
+            if let issue = health.issues[.mood] {
+                Text(issue).foregroundStyle(.secondary)
+            }
         } footer: {
-            Text(health.state == .on
+            Text(health.isOn
                  ? "Check-ins are saved as State of Mind."
                  : "Turn on Apple Health first. Check-ins are kept on this iPhone.")
         }

@@ -2,6 +2,9 @@ package com.notwearable.app.phone
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.notwearable.app.notification.AppAlerts
+import com.notwearable.app.notification.AppNameResolver
+import com.notwearable.app.settings.SettingsManager
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -23,7 +26,8 @@ object Backup {
 
     /** Settings files that are backed up, without what belongs to this watch or this day only. */
     internal val FILES = mapOf(
-        "notwearable_settings" to Keys(skip = setOf("onboarding_complete", "call_permissions_asked")),
+        SettingsManager.PREFS_NAME to Keys(skip = setOf("onboarding_complete", "call_permissions_asked")),
+        AppNameResolver.PREFS_NAME to Keys(),
         "morning" to Keys(skip = setOf("shown_day")),
         "notwearable_health_alerts" to
             Keys(only = setOf("heart_rate", "high", "low", "move", "move_from", "move_to", "move_days", "workout")),
@@ -54,11 +58,20 @@ object Backup {
     }
 
     /** Puts saved settings back. Returns how many there were. */
-    fun restore(context: Context, saved: JSONObject): Int {
+    fun restore(context: Context, saved: JSONObject): Int =
+        restore(saved) { context.getSharedPreferences(it, Context.MODE_PRIVATE).edit() }
+
+    internal fun restore(saved: JSONObject, editFile: (String) -> SharedPreferences.Editor): Int {
         var count = 0
+        val hasAppList = saved.optJSONObject(AppNameResolver.PREFS_NAME) != null
         for ((file, keys) in FILES) {
             val values = saved.optJSONObject(file) ?: continue
-            val editor = context.getSharedPreferences(file, Context.MODE_PRIVATE).edit()
+            val editor = editFile(file)
+            // If supplied, the saved app list replaces this one, including an empty list.
+            if (file == AppNameResolver.PREFS_NAME) editor.clear()
+            if (hasAppList && file == SettingsManager.PREFS_NAME) {
+                AppAlerts.appListSettings.filterNot(values::has).forEach { editor.remove(it) }
+            }
             for (key in values.keys()) {
                 if (key !in keys) continue
                 val entry = values.optJSONArray(key) ?: continue

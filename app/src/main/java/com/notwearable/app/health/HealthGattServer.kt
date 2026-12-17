@@ -15,6 +15,7 @@ import android.content.Context
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import com.notwearable.app.phone.BudsDirect
 import com.notwearable.app.phone.Framing
 import com.notwearable.app.phone.PhoneLink
 import java.util.UUID
@@ -107,7 +108,7 @@ class HealthGattServer(private val context: Context) {
     private val sending = Mutex()
     /** The pieces of one message must arrive one after another. */
     private val messages = Mutex()
-    @Volatile private var sent: CompletableDeferred<Boolean>? = null
+    @Volatile private var sent: Pair<BluetoothDevice, CompletableDeferred<Boolean>>? = null
 
     @Synchronized
     fun start() {
@@ -126,13 +127,13 @@ class HealthGattServer(private val context: Context) {
         addNextService()
         scope.launch {
             var announced = monitor.state.value
-            var announcedAt = 0L
+            var announcedAt: Long? = null
             var changedAt: Long? = null
             combine(store.revision, monitor.state) { revision, state -> revision to state }
                 .distinctUntilChanged().drop(1).collectLatest { (_, state) ->
                     val changed = changedAt ?: SystemClock.elapsedRealtime().also { changedAt = it }
                     var at = changed + ANNOUNCE_DELAY_MS
-                    if (state == announced) at = maxOf(at, announcedAt + RECORDS_SPACING_MS)
+                    if (state == announced) announcedAt?.let { at = maxOf(at, it + RECORDS_SPACING_MS) }
                     delay(at - SystemClock.elapsedRealtime())
                     changedAt = null
                     announced = state
@@ -234,7 +235,10 @@ class HealthGattServer(private val context: Context) {
     /** Android adds one service at a time: the next only after onServiceAdded. */
     private fun addNextService() {
         val next = pendingServices.removeFirstOrNull() ?: return
-        if (server?.addService(next) != true) Log.w(TAG, "Couldn't add ${next.uuid}")
+        if (server?.addService(next) != true) {
+            Log.w(TAG, "Couldn't add ${next.uuid}")
+            addNextService()
+        }
     }
 
     // --- Subscriptions -------------------------------------------------------------------------
@@ -275,16 +279,23 @@ class HealthGattServer(private val context: Context) {
             val gatt = server ?: return@withLock false
             val target = gatt.getService(service)?.getCharacteristic(characteristic)
                 ?: return@withLock false
-            val done = CompletableDeferred<Boolean>()
-            sent = done
-            val started = if (Build.VERSION.SDK_INT >= 33) {
-                gatt.notifyCharacteristicChanged(device, target, false, value) ==
-                    BluetoothStatusCodes.SUCCESS
-            } else {
-                target.value = value
-                gatt.notifyCharacteristicChanged(device, target, false)
+            // A new transfer can cancel this one, but must wait for the outstanding BLE send.
+            withContext(NonCancellable) {
+                val done = CompletableDeferred<Boolean>()
+                sent = device to done
+                try {
+                    val started = if (Build.VERSION.SDK_INT >= 33) {
+                        gatt.notifyCharacteristicChanged(device, target, false, value) ==
+                            BluetoothStatusCodes.SUCCESS
+                    } else {
+                        target.value = value
+                        gatt.notifyCharacteristicChanged(device, target, false)
+                    }
+                    started && withTimeoutOrNull(SEND_TIMEOUT_MS) { done.await() } == true
+                } finally {
+                    sent = null
+                }
             }
-            started && withTimeoutOrNull(SEND_TIMEOUT_MS) { done.await() } == true
         }
     }
 
@@ -313,26 +324,31 @@ class HealthGattServer(private val context: Context) {
         return Framing.split(message, payloadSize).all { notify(device, SYNC_SERVICE, TO_PHONE, it, stillCurrent) }
     }
 
-    private fun sendRecords(device: BluetoothDevice, afterId: Long) {
+    private fun sendRecords(device: BluetoothDevice, afterId: Long, token: Int? = null) {
         transfer?.cancel()
         transfer = scope.launch {
+            val through = store.newestId()
+            val limit = if (token == null) Int.MAX_VALUE else HealthProtocol.PAGE_SIZE
             var last = afterId
             var count = 0
-            while (true) {
-                val batch = store.after(last, READ_BATCH)
+            while (count < limit) {
+                val batch = store.after(last, minOf(READ_BATCH, limit - count), through)
                 if (batch.isEmpty()) break
-                for (chunk in batch.chunked(HealthProtocol.recordsPerFrame(payloadSize))) {
-                    val frame = HealthProtocol.recordsFrame(chunk)
+                for (chunk in batch.chunked(HealthProtocol.recordsPerFrame(payloadSize, token != null))) {
+                    val frame = HealthProtocol.recordsFrame(chunk, token)
                     if (!notify(device, SYNC_SERVICE, SYNC_DATA, frame)) {
-                        Log.w(TAG, "Sending stopped after $count records; the phone will ask again")
+                        Log.w(TAG, "Sending stopped after $count records; the phone can retry")
                         return@launch
                     }
                     last = chunk.last().id
                     count += chunk.size
                 }
             }
-            notify(device, SYNC_SERVICE, SYNC_DATA, HealthProtocol.endFrame(last))
-            Log.i(TAG, "Sent $count records")
+            if (notify(device, SYNC_SERVICE, SYNC_DATA, HealthProtocol.endFrame(last, token, count))) {
+                Log.i(TAG, "Sent $count records")
+            } else {
+                Log.w(TAG, "Couldn't finish sending $count records")
+            }
         }
     }
 
@@ -340,12 +356,14 @@ class HealthGattServer(private val context: Context) {
 
     private val callback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            // The watch's own short link to the earbuds is reported here too
+            if (BudsDirect.isBuds(device.address)) return
             val connected = newState == BluetoothProfile.STATE_CONNECTED
             synchronized(devices) { if (connected) devices += device else devices -= device }
             if (!connected) {
                 payloadSize = DEFAULT_PAYLOAD
                 transfer?.cancel()
-                sent?.complete(false)
+                sent?.takeIf { it.first == device }?.second?.complete(false)
             }
             updateListening()
             Log.i(TAG, "Phone ${if (connected) "connected" else "disconnected"}")
@@ -357,12 +375,13 @@ class HealthGattServer(private val context: Context) {
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-            payloadSize = mtu - 3
+            if (BudsDirect.isBuds(device.address)) return
+            payloadSize = (mtu - 3).coerceIn(DEFAULT_PAYLOAD, 512)
             Log.i(TAG, "MTU $mtu")
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
-            sent?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            sent?.takeIf { it.first == device }?.second?.complete(status == BluetoothGatt.GATT_SUCCESS)
         }
 
         override fun onCharacteristicReadRequest(
@@ -380,21 +399,33 @@ class HealthGattServer(private val context: Context) {
                 else -> null
             }
             respond(device, requestId, offset, value, BluetoothGatt.GATT_READ_NOT_PERMITTED)
+            if (characteristic.uuid == SYNC_STATUS && value != null && synchronized(devices) { devices.add(device) }) {
+                updateListening()
+            }
         }
 
         override fun onCharacteristicWriteRequest(
             device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray
         ) {
-            if (characteristic.uuid == FROM_PHONE && isTrusted(device) && !preparedWrite) {
+            if (characteristic.uuid == FROM_PHONE && isTrusted(device) && !preparedWrite && offset == 0) {
                 if (responseNeeded) {
                     server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
                 }
+                if (synchronized(devices) { devices.add(device) }) updateListening()
                 PhoneLink.receive(value)
                 return
             }
-            val command = HealthProtocol.parseCommand(value)
-                .takeIf { characteristic.uuid == SYNC_CONTROL && isTrusted(device) && !preparedWrite }
+            val parsed = HealthProtocol.parseCommand(value)
+                .takeIf { characteristic.uuid == SYNC_CONTROL && isTrusted(device) && !preparedWrite && offset == 0 }
+            val command = when (parsed) {
+                is HealthProtocol.Command.ReadAfter -> parsed.takeIf { isSubscribed(device, SYNC_DATA) }
+                is HealthProtocol.Command.ReadPage -> parsed.takeIf {
+                    it.storeId == store.storeId && isSubscribed(device, SYNC_DATA)
+                }
+                is HealthProtocol.Command.AckStore -> parsed.takeIf { it.storeId == store.storeId }
+                else -> parsed
+            }
             if (responseNeeded) {
                 server?.sendResponse(
                     device, requestId,
@@ -402,15 +433,26 @@ class HealthGattServer(private val context: Context) {
                     offset, null
                 )
             }
+            if (command == null) {
+                if (parsed is HealthProtocol.Command.ReadAfter || parsed is HealthProtocol.Command.ReadPage) {
+                    Log.w(TAG, "Health sync needs a current status and data subscription")
+                } else {
+                    Log.w(TAG, "Ignored an unexpected write")
+                }
+                return
+            }
             synchronized(devices) { devices += device }
             when (command) {
                 is HealthProtocol.Command.ReadAfter -> sendRecords(device, command.id)
-                is HealthProtocol.Command.Ack -> {
-                    store.acknowledge(command.id)
-                    Log.i(TAG, "The iPhone has everything up to ${command.id}")
-                }
-                null -> Log.w(TAG, "Ignored an unexpected write")
+                is HealthProtocol.Command.ReadPage -> sendRecords(device, command.id, command.token)
+                is HealthProtocol.Command.Ack -> acknowledge(command.id)
+                is HealthProtocol.Command.AckStore -> acknowledge(command.id)
             }
+        }
+
+        private fun acknowledge(id: Long) {
+            store.acknowledge(id)
+            Log.i(TAG, "The iPhone has everything up to $id")
         }
 
         override fun onDescriptorReadRequest(
@@ -431,14 +473,13 @@ class HealthGattServer(private val context: Context) {
             device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray
         ) {
-            val accepted = descriptor.uuid == CCCD_UUID && isTrusted(device)
+            val enabled = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            val accepted = descriptor.uuid == CCCD_UUID && isTrusted(device) && !preparedWrite && offset == 0 &&
+                (enabled || value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE))
             if (accepted) {
                 synchronized(devices) { devices += device }
-                setSubscribed(
-                    device, descriptor.characteristic.uuid,
-                    value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                )
-                updateListening()
+                setSubscribed(device, descriptor.characteristic.uuid, enabled)
+                if (!enabled && descriptor.characteristic.uuid == SYNC_DATA) transfer?.cancel()
             }
             if (responseNeeded) {
                 server?.sendResponse(
@@ -447,6 +488,7 @@ class HealthGattServer(private val context: Context) {
                     offset, null
                 )
             }
+            if (accepted) updateListening()
         }
     }
 

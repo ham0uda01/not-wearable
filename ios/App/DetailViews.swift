@@ -58,10 +58,10 @@ struct MetricView: View {
     @ViewBuilder private var sources: some View {
         if let others = link.counts.others[metric], !others.isEmpty {
             Section {
-                LabeledContent(link.watch?.name ?? "Galaxy Watch", value: text(link.archive.today(metric) ?? 0))
+                LabeledContent(link.watch?.name ?? "Galaxy Watch", value: link.archive.today(metric).map(text) ?? "No data")
                 ForEach(others) { LabeledContent($0.name, value: text($0.value * metric.scale)) }
                 LabeledContent("Counted Together") {
-                    Text(text(link.today(metric) ?? 0)).fontWeight(.semibold).foregroundStyle(metric.color)
+                    Text(link.today(metric).map(text) ?? "No data").fontWeight(.semibold).foregroundStyle(metric.color)
                 }
             } header: {
                 Text("Today by Device")

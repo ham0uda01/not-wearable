@@ -3,7 +3,10 @@
 
     <!-- BLE permissions -->
     <uses-permission android:name="android.permission.BLUETOOTH" />
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <!-- Only to find the earbuds, never a place: so it works with Location off -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
@@ -72,6 +75,7 @@
 
     <!-- The settings screens Mobile Plan and Display and Buttons may open -->
     <queries>
+        <package android:name="com.samsung.android.wear.shealth" />
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
         <intent><action android:name="android.telephony.euicc.action.MANAGE_EMBEDDED_SUBSCRIPTIONS" /></intent>
         <intent><action android:name="android.settings.NETWORK_OPERATOR_SETTINGS" /></intent>
@@ -112,6 +116,19 @@
             android:icon="@drawable/ic_launcher_media"
             android:label="@string/media_app_name"
             android:taskAffinity="com.notwearable.app.media">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- "Buds": their controls, also for a watch button set to open it -->
+        <activity
+            android:name=".ui.BudsActivity"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_buds"
+            android:label="@string/buds_app_name"
+            android:taskAffinity="com.notwearable.app.buds">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -208,6 +225,17 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <activity
+            android:name=".health.SamsungHealthShortcutActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <service
+            android:name=".health.HeartRateService"
+            android:exported="false"
+            android:foregroundServiceType="health" />
+
         <service
             android:name=".workout.WorkoutService"
             android:exported="false"
@@ -294,6 +322,39 @@
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="900" />
+        </service>
+
+        <service
+            android:name=".complication.BudsComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_buds"
+            android:label="@string/buds_complication"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="RANGED_VALUE,SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
+        </service>
+        <service
+            android:name=".complication.NowPlayingComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_music_note"
+            android:label="@string/music_complication"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LONG_TEXT,SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
         </service>
 
         <!-- New steps, heart rates and sleep from the watch's health service -->
@@ -386,7 +447,7 @@
         <service
             android:name=".tile.BudsTileService"
             android:exported="true"
-            android:icon="@drawable/ic_volume_up"
+            android:icon="@drawable/ic_buds"
             android:label="@string/buds_tile_label"
             android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
             <intent-filter>
@@ -394,7 +455,7 @@
             </intent-filter>
             <meta-data
                 android:name="androidx.wear.tiles.PREVIEW"
-                android:resource="@drawable/ic_launcher" />
+                android:resource="@drawable/ic_launcher_buds" />
         </service>
 
         <!-- Medication reminders: the alarm, the buttons on a reminder, and the clock or time zone changing -->

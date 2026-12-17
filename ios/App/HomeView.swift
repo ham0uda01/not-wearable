@@ -6,39 +6,75 @@ struct HomeView: View {
     @EnvironmentObject private var link: WatchLink
     @EnvironmentObject private var companion: Companion
 
+    private let showWorkoutsOnLaunch: Bool
+    private enum SectionAnchor: Hashable { case workouts }
+
+    init(showWorkoutsOnLaunch: Bool = false) {
+        self.showWorkoutsOnLaunch = showWorkoutsOnLaunch
+    }
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if link.link == .bluetoothOff || link.link == .notAllowed || link.watch == nil {
-                        ConnectCard()
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        if link.link == .bluetoothOff || link.link == .notAllowed || link.watch == nil {
+                            ConnectCard()
+                        }
+                        if link.recording == false || link.healthSetupMessage != nil {
+                            RecordingCard()
+                        }
+                        NavigationLink {
+                            HealthSyncView(health: link.health)
+                        } label: {
+                            HStack {
+                                IconLabel("Health Sync", symbol: "arrow.triangle.2.circlepath", color: .pink)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            }
+                            .card()
+                        }
+                        .buttonStyle(PressStyle())
+                        Text("Today")
+                            .font(.title2.bold())
+                            .padding(.top, 8)
+                        ActivityCard()
+                        GoalsCard()
+                        WeekCard()
+                        RecentWorkoutsSection(library: companion.library)
+                            .id(SectionAnchor.workouts)
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
+                            NavigationLink(value: Metric.heartRate) { MetricCard(metric: .heartRate) }
+                            NavigationLink(value: Metric.heartRate) { RestingCard() }
+                            NavigationLink(value: Metric.sleep) { MetricCard(metric: .sleep) }
+                            NavigationLink(value: Metric.energy) { MetricCard(metric: .energy) }
+                        }
+                        .buttonStyle(PressStyle())
+                        NavigationLink { StressView(health: link.health) } label: { StressCard() }
+                            .buttonStyle(PressStyle())
+                        HealthCard(health: link.health)
+                        WellnessCard()
+                        MoodCard()
                     }
-                    Text("Today")
-                        .font(.title2.bold())
-                        .padding(.top, 8)
-                    ActivityCard()
-                    GoalsCard()
-                    WeekCard()
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
-                        NavigationLink(value: Metric.heartRate) { MetricCard(metric: .heartRate) }
-                        NavigationLink(value: Metric.heartRate) { RestingCard() }
-                        NavigationLink(value: Metric.sleep) { MetricCard(metric: .sleep) }
-                        NavigationLink(value: Metric.energy) { MetricCard(metric: .energy) }
-                    }
-                    .buttonStyle(PressStyle())
-                    HealthCard(health: link.health)
-                    WellnessCard()
-                    MoodCard()
+                    .padding(.horizontal)
+                    .padding(.bottom, 24)
                 }
-                .padding(.horizontal)
-                .padding(.bottom, 24)
-            }
-            .background(Theme.page)
-            .navigationTitle("Summary")
-            .navigationDestination(for: Metric.self) { MetricView(metric: $0) }
-            .refreshable {
-                link.refresh()
-                await companion.countTogether()
+                .task {
+                    guard showWorkoutsOnLaunch else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    scroll.scrollTo(SectionAnchor.workouts, anchor: .top)
+                }
+                .background(Theme.page)
+                .navigationTitle("Summary")
+                .navigationDestination(for: Metric.self) { MetricView(metric: $0) }
+                .task(id: link.supportsHealthSync) { link.refreshHealthStatus() }
+                .onChange(of: link.canTalk) { _, ready in if ready { link.refreshHealthStatus() } }
+                .refreshable {
+                    link.refresh()
+                    link.refreshHealthStatus()
+                    await companion.countTogether()
+                }
             }
         }
     }
@@ -239,51 +275,299 @@ private struct ValueCard: View {
     }
 }
 
-/// Turns on saving to Apple Health, or says why it can't.
-private struct HealthCard: View {
+private struct RecordingCard: View {
     @EnvironmentObject private var link: WatchLink
-    @ObservedObject var health: HealthExporter
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "heart.fill")
-                .font(.title3)
-                .foregroundStyle(.pink)
-                .frame(width: 40, height: 40)
-                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Apple Health").font(.headline)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(link.recording == false ? "Health Recording Is Off" : "Finish Health Setup").font(.headline)
+            if let message = link.healthSetupMessage ?? link.healthStatusIssue {
                 Text(message).font(.subheadline).foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
-            if health.state != .unavailable {
-                Toggle("Apple Health", isOn: isOn).labelsHidden()
+            if link.supportsHealthSync == false {
+                Text("Turn on Record Health in Health on your watch.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            } else if link.recording == false {
+                Button(link.turningOnRecording ? "Turning On…" : "Turn On") { link.turnOnRecording() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!link.canTalk || link.turningOnRecording)
             }
         }
         .card()
-        .padding(.top, 8)
     }
+}
 
-    private var isOn: Binding<Bool> {
-        Binding(
-            get: { health.state != .off },
-            set: { on in
-                if on {
-                    Task { await link.turnOnHealth() }
-                } else {
-                    Task { await link.turnOffHealth() }
+private struct HealthSyncView: View {
+    @EnvironmentObject private var link: WatchLink
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject var health: HealthExporter
+
+    var body: some View {
+        ThemedList {
+            Section("Watch") {
+                LabeledContent("Health Recording", value: link.recording.map { $0 ? "On" : "Off" } ?? unavailable)
+                LabeledContent("Missing Permissions", value: permissions)
+                if let problem = link.healthStatus?.problem {
+                    Text(problem).foregroundStyle(.secondary)
+                }
+                if let message = link.healthSetupMessage {
+                    Text(message).foregroundStyle(.secondary)
+                }
+                if link.recording == false, link.supportsHealthSync == true {
+                    Button(link.turningOnRecording ? "Turning On…" : "Turn On") { link.turnOnRecording() }
+                        .disabled(!link.canTalk || link.turningOnRecording)
+                } else if link.recording == false, link.supportsHealthSync == false {
+                    Text("Turn on Record Health in Health on your watch.").foregroundStyle(.secondary)
                 }
             }
-        )
+            Section {
+                LabeledContent("Records Waiting", value: link.healthStatus?.waiting?.formatted() ?? unavailable)
+                LabeledContent("Last Sync", value: link.healthStatus.map { status in
+                    status.waiting == nil ? unavailable : status.lastSync.map(date) ?? "Never"
+                } ?? unavailable)
+                if let issue = link.healthSyncIssue {
+                    Text(issue).foregroundStyle(.secondary)
+                }
+                if link.healthUpdatesMissing {
+                    Text("Automatic health updates stopped. Try Sync Now.").foregroundStyle(.secondary)
+                }
+                if let issue = link.healthStatusIssue, issue != link.healthSyncIssue {
+                    Text(issue).foregroundStyle(.secondary)
+                }
+                if let problem = link.healthStatus?.storeProblem {
+                    Text(problem).foregroundStyle(.secondary)
+                }
+                Button { link.syncHealthNow() } label: {
+                    IconLabel("Sync Now", symbol: "arrow.clockwise", color: Theme.accent)
+                }
+                .disabled(link.isSyncing)
+            } header: {
+                Text("Transfer")
+            } footer: {
+                if link.isSyncing {
+                    Text("Receiving records…")
+                } else if link.supportsHealthSync == false {
+                    Text("Update the watch app for health sync details.")
+                }
+            }
+            Section {
+                ForEach(Metric.allCases) { metric in
+                    LabeledContent(metric.title, value: lastRecord(metric.type))
+                }
+                if link.healthStatus?.stress != nil {
+                    LabeledContent("Stress estimate", value: lastRecord(.stress))
+                    LabeledContent("HRV SDNN", value: lastRecord(.hrvSDNN))
+                    LabeledContent("HRV RMSSD", value: lastRecord(.hrvRMSSD))
+                }
+            } header: {
+                Text("Last Record on Watch")
+            } footer: {
+                if link.healthStatus?.latest?.isEmpty == true, link.recording == true {
+                    Text("Wear the watch and move around. Health readings arrive in batches.")
+                }
+            }
+            Section("Apple Health") {
+                LabeledContent("Export", value: appleHealthState)
+                if case .failed(let reason) = health.state {
+                    Text(reason).foregroundStyle(.secondary)
+                }
+                if !health.missingWriteAccess.isEmpty {
+                    let missing = Metric.allCases.filter { health.missingWriteAccess.contains($0.type) }
+                    LabeledContent("Write Access Needed", value: missing.map(\.title).joined(separator: ", "))
+                }
+            }
+            Section("Samsung Health") {
+                LabeledContent("ECG", value: "Not available")
+                LabeledContent("Blood Pressure", value: "Not available")
+                LabeledContent("Sleep Stages", value: "Not available")
+            }
+        }
+        .navigationTitle("Health Sync")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { link.syncHealthNow() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            link.refresh()
+            while !Task.isCancelled {
+                link.refreshHealthStatus()
+                try? await Task.sleep(for: .seconds(10))
+            }
+        }
+        .onChange(of: link.canTalk) { _, ready in
+            if ready { link.refreshHealthStatus() }
+        }
+        .onChange(of: link.supportsHealthSync) { _, supported in
+            if supported == true { link.refreshHealthStatus() }
+        }
+    }
+
+    private var unavailable: String {
+        if link.link != .connected { return link.link.text }
+        if link.supportsHealthSync == false { return "Watch app too old" }
+        if link.healthStatusIssue != nil || link.healthStatus?.storeProblem != nil || link.healthSyncIssue != nil {
+            return "Unavailable"
+        }
+        if !link.canTalk { return "Waiting for watch messages" }
+        return "Waiting for watch…"
+    }
+
+    private var permissions: String {
+        guard let missing = link.healthStatus?.missing else { return unavailable }
+        if missing.isEmpty { return "None" }
+        return missing.map { permission in
+            switch permission {
+            case "android.permission.ACTIVITY_RECOGNITION": "Physical activity"
+            case "android.permission.BODY_SENSORS": "Heart rate"
+            case "android.permission.BODY_SENSORS_BACKGROUND": "Heart rate in background"
+            default: permission
+            }
+        }.joined(separator: ", ")
+    }
+
+    private var appleHealthState: String {
+        switch health.state {
+        case .off: "Off"
+        case .on: health.missingWriteAccess.isEmpty ? "On" : "Limited"
+        case .unavailable: "Unavailable"
+        case .failed: "Needs attention"
+        }
+    }
+
+    private func lastRecord(_ type: HealthType) -> String {
+        guard let status = link.healthStatus, status.latest != nil else { return unavailable }
+        return status.latestDate(for: type).map(date) ?? "No record yet"
+    }
+
+    private func date(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .shortened) }
+}
+
+/// Opens the export settings and shows when Health needs attention.
+private struct HealthCard: View {
+    @ObservedObject var health: HealthExporter
+
+    var body: some View {
+        NavigationLink { AppleHealthPage(health: health) } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    IconLabel("Apple Health", symbol: "heart.fill", color: .pink)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                }
+                Text(message).font(.subheadline).foregroundStyle(.secondary)
+            }
+            .card()
+        }
+        .buttonStyle(PressStyle())
+        .padding(.top, 8)
     }
 
     private var message: String {
         switch health.state {
-        case .off: "Save your watch's data to Health, and count your iPhone's steps too"
-        case .on: "Saving your watch's data, and counting your iPhone's steps too"
-        case .unavailable: "This install of Not Wearable can't use Health. Your data stays in this app."
+        case .off: "Choose what to save to Apple Health."
+        case .on:
+            if health.waitingForUnlock { "Waiting for your iPhone to unlock." }
+            else if !health.issues.isEmpty { "Some data needs attention." }
+            else { "Saving allowed watch data." }
+        case .unavailable: "Apple Health is unavailable in this install."
         case .failed(let reason): reason
         }
+    }
+}
+
+private struct AppleHealthPage: View {
+    @EnvironmentObject private var link: WatchLink
+    @EnvironmentObject private var companion: Companion
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject var health: HealthExporter
+
+    var body: some View {
+        ThemedList {
+            Section {
+                if health.state != .unavailable {
+                    Toggle("Save to Apple Health", isOn: Binding(
+                        get: { health.isOn },
+                        set: { on in Task { if on { await link.turnOnHealth() } else { await link.turnOffHealth() } } }
+                    ))
+                    Button("Save Past Data Again") { Task { await companion.syncAppleHealth(replay: true) } }
+                        .disabled(!health.isOn || companion.savingAppleHealth)
+                } else {
+                    Text("This install of Not Wearable can't use Apple Health.")
+                }
+                if companion.savingAppleHealth {
+                    LabeledContent("Export", value: "Saving…")
+                } else if health.waitingForUnlock {
+                    Text("Unlock this iPhone to finish saving. Your data is queued.")
+                }
+                if case .failed(let error) = health.state {
+                    Text(error).foregroundStyle(.secondary)
+                }
+                if let error = companion.healthReplayIssue {
+                    Text(error).foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("To allow a type, open Health, tap your profile, then Apps and Services → Not Wearable.")
+            }
+            Section {
+                Toggle("Estimate Daily Active Energy", isOn: Binding(
+                    get: { health.estimatesActiveEnergy },
+                    set: { on in Task { await health.setEstimatedEnergy(on) } }
+                ))
+                Toggle("Save Measured HRV", isOn: Binding(
+                    get: { health.exportsHRV },
+                    set: { on in Task { await health.setHRVExport(on) } }
+                ))
+                if #available(iOS 18.0, *) {
+                    Toggle("Save Mood Check-ins", isOn: Binding(
+                        get: { health.exportsMood },
+                        set: { on in Task { await health.saveMood(on) } }
+                    ))
+                }
+            } footer: {
+                Text("Daily active energy is estimated from watch calories outside workouts after subtracting resting energy.")
+            }
+            .disabled(!health.isOn)
+            Section("Write Access") {
+                ForEach(HealthExportProgress.Kind.allCases) { kind in
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent(kind.title, value: access(kind))
+                        if let saved = health.lastSaved(kind) {
+                            Text("Last saved \(saved.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("No save recorded").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let issue = issue(kind) {
+                            Text(issue).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section("Steps and Distance") {
+                Text("Health combines overlapping counts using your source order. To prefer watch data, put Not Wearable first in the type’s Data Sources & Access.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Apple Health")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: scenePhase) {
+            if scenePhase == .active { health.refreshAccess() }
+        }
+        .refreshable { await companion.syncAppleHealth() }
+    }
+
+    private func access(_ kind: HealthExportProgress.Kind) -> String {
+        if health.state == .unavailable { return "Unavailable" }
+        if kind == .mood {
+            if #unavailable(iOS 18.0) { return "Needs iOS 18" }
+        }
+        if !health.allowed.contains(kind) { return "Not allowed" }
+        if health.switchIsOff(kind) { return "Off in Not Wearable" }
+        return "Allowed"
+    }
+
+    private func issue(_ kind: HealthExportProgress.Kind) -> String? {
+        if let issue = health.issues[kind] { return issue }
+        return kind == .hrv ? health.hrvIssue : nil
     }
 }
 

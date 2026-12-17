@@ -31,6 +31,31 @@ struct WatchOptions: Decodable, Equatable {
         static let lowChoices = [0, 35, 40, 45, 50, 55]
     }
 
+    enum HeartRateMode: String, CaseIterable, Identifiable {
+        case automatic, five = "5", ten = "10", thirty = "30", continuous
+
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .automatic: "Automatic"
+            case .five: "Every 5 Minutes"
+            case .ten: "Every 10 Minutes"
+            case .thirty: "Every 30 Minutes"
+            case .continuous: "Continuous"
+            }
+        }
+    }
+
+    struct Measurement: Decodable, Equatable {
+        private let mode: String
+        var schedule: HeartRateMode? { HeartRateMode(rawValue: mode) }
+        let stepsDistance: Bool
+        let floors: Bool
+        let heartRate: Bool
+        let sleep: Bool
+        let status: String?
+    }
+
     struct Speech: Decodable, Equatable {
         var on: Bool
         var headphones: Bool
@@ -52,6 +77,7 @@ struct WatchOptions: Decodable, Equatable {
 
     let t: String
     var health: Health
+    var measurement: Measurement?
     var leftBehind: LeftBehindMode
     var vibration: Bool
     var pattern: String
@@ -72,7 +98,10 @@ struct WatchOptions: Decodable, Equatable {
         return options
     }
 
-    enum Group: String { case sound, speech, advanced, health }
+    enum Group: String { case sound, speech, advanced, health, measurement }
+
+    static let openSamsungHealth = "openSamsungHealth"
+    static let samsungHealthOpened = "samsungHealthOpened"
 
     static func edit(_ group: Group, _ field: String, _ value: Any, id: Int, app: String? = nil) -> Data {
         var fields: [String: Any] = ["group": group.rawValue, "field": field, "value": value, "id": id]
